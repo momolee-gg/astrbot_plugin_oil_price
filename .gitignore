@@ -42,6 +42,10 @@ oil_backup*/
 .DS_Store
 Thumbs.db
 
+# 本机开发工具状态（Mimosa hook 快照 / ZCode 计划文件等，仅本地保留，2026-12-10）
+.mimosa/
+.zcode/
+
 # 凭据（双保险）
 .env
 .env.*
