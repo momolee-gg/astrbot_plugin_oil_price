@@ -1155,8 +1155,39 @@ class OilPricePlugin(Star):
             )
         return out
 
+    def _active_platform_ids(self) -> set:
+        """当前已装载平台的 id 集合（即 UMO 首段）；取不到时返回空集合=不过滤。
+
+        已删除平台（如早期 QQ）的旧 UMO 仍留在核心 umo_aliases 表里，设置页
+        据此把它们过滤掉，避免列出永远收不到消息的死会话（oil_1012）。
+        """
+        try:
+            insts = self.context.platform_manager.get_insts()
+        except Exception:
+            return set()
+        ids = set()
+        for inst in insts or []:
+            pid = ""
+            meta = getattr(inst, "meta", None)
+            if callable(meta):
+                try:
+                    pid = str(getattr(meta(), "id", "") or "")
+                except Exception:
+                    pid = ""
+            if not pid:
+                cfg = getattr(inst, "config", None)
+                if isinstance(cfg, dict):
+                    pid = str(cfg.get("id") or "")
+            if pid:
+                ids.add(pid)
+        return ids
+
     def _all_sessions(self) -> list:
-        """核心会话记录与插件被动记录按 umo 合并（核心在前，标签取更全者）。"""
+        """核心会话记录与插件被动记录按 umo 合并（核心在前，标签取更全者）。
+
+        只保留当前已装载平台的会话（见 _active_platform_ids）；平台集合取不到时
+        不过滤，保持原有行为。
+        """
         merged = {}
         for s in self.store.all_seen_sessions() + self._core_sessions():
             umo = s["umo"]
@@ -1171,6 +1202,11 @@ class OilPricePlugin(Star):
                 continue
             merged[umo] = dict(s)
         out = list(merged.values())
+        active = self._active_platform_ids()
+        if active:
+            out = [
+                s for s in out if ":" not in s["umo"] or s["umo"].split(":", 1)[0] in active
+            ]
         out.sort(key=lambda s: s.get("last") or "", reverse=True)
         return out
 

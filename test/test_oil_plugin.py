@@ -206,18 +206,44 @@ class FakeImageService:
         return record
 
 
+class MockPlatform:
+    """模拟已装载的平台实例（只需 meta().id / config["id"] 两个取 id 的入口）。"""
+
+    def __init__(self, pid: str):
+        self.config = {"id": pid}
+
+    def meta(self):
+        class _Meta:
+            id = self.config["id"]
+
+        return _Meta()
+
+
+class MockPlatformManager:
+    def __init__(self, ids):
+        self._insts = [MockPlatform(i) for i in ids]
+
+    def get_insts(self):
+        return list(self._insts)
+
+
 class MockContext:
     def __init__(
         self,
         gen_service=None,
         gen_installed: bool = True,
         gen_activated: bool = True,
+        platform_ids=None,
     ):
         self.apis = []
         self.sent_messages = []
         self.gen_installed = gen_installed
         self.gen_activated = gen_activated
         self.star_cls = FakeStarCls(gen_service) if gen_service is not None else None
+        # 未传 platform_ids 时不挂 platform_manager：模拟"取不到平台集合"，
+        # 会话列表按原行为不过滤
+        if platform_ids is not None:
+            self.platform_manager = MockPlatformManager(platform_ids)
 
     def register_web_api(self, route, handler, methods, desc):
         self.apis.append((route, tuple(methods), desc))
@@ -4737,6 +4763,24 @@ class TestSeenSessionHandlers(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(core["label"], "油价群")
         self.assertEqual(core["bot"], "猫饼")
         self.assertEqual(core["kind"], "group")
+
+    async def test_s08_sessions_filtered_by_active_platform(self):
+        """已删除平台（旧 QQ 的 default 前缀）不再出现在会话列表（oil_1012）。"""
+        pl, ctx, _cfg = make_plugin(name="s08")
+        pl.store.record_seen_session("default:GroupMessage:10001", "老QQ群")
+        pl.store.record_seen_session("猫饼:GroupMessage:oc_1", "飞书群")
+        ctx.platform_manager = MockPlatformManager(["猫饼"])
+        data = json.loads((await pl._web_sessions_list()).body)
+        umos = [s["umo"] for s in data["sessions"]]
+        self.assertIn("猫饼:GroupMessage:oc_1", umos)
+        self.assertNotIn("default:GroupMessage:10001", umos)
+
+    async def test_s09_sessions_unfiltered_without_platform_manager(self):
+        """取不到平台实例集合时不过滤（保持原行为，避免误伤）。"""
+        pl, _ctx, _cfg = make_plugin(name="s09")
+        pl.store.record_seen_session("default:GroupMessage:10001", "老QQ群")
+        data = json.loads((await pl._web_sessions_list()).body)
+        self.assertEqual(data["sessions"][0]["umo"], "default:GroupMessage:10001")
 
 
 # ======================= 真实 API 冒烟（可选） =======================
