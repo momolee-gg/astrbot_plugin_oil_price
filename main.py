@@ -169,6 +169,12 @@ class OilPricePlugin(Star):
             "sessions_list",
         )
         context.register_web_api(
+            f"/{PLUGIN_NAME}/sessions/hide",
+            self._web_sessions_hide,
+            ["POST"],
+            "sessions_hide",
+        )
+        context.register_web_api(
             f"/{PLUGIN_NAME}/targets/test",
             self._web_target_test,
             ["POST"],
@@ -1093,8 +1099,53 @@ class OilPricePlugin(Star):
 
     async def _web_sessions_list(self):
         """「从记录会话选择」数据源：AstrBot 核心会话来源记录（umo_aliases，
-        只读）为主、插件被动记录（含最近活跃时间）为补充，按 umo 合并去重。"""
-        return json_response({"sessions": self._all_sessions()})
+        只读）为主、插件被动记录（含最近活跃时间）为补充，按 umo 合并去重。
+
+        返回结果已过滤掉：非当前平台实例的会话、设置页手动隐藏的会话；
+        hidden 为隐藏列表（供页面「恢复全部」用）。
+        """
+        hidden = self.prefs.hidden_sessions()
+        return json_response(
+            {
+                "sessions": self._all_sessions(),
+                "hidden": hidden,
+                "hidden_count": len(hidden),
+            }
+        )
+
+    async def _web_sessions_hide(self):
+        """手动隐藏/恢复会话（oil_1012）：只改本插件配置，不动 AstrBot 核心数据。
+
+        body: {action: "hide"|"show"|"clear", umo?: str}
+        """
+        payload = await request.json(default={})
+        payload = payload if isinstance(payload, dict) else {}
+        action = str(payload.get("action") or "").strip()
+        umo = str(payload.get("umo") or "").strip()
+        hidden = self.prefs.hidden_sessions()
+        if action == "hide":
+            if not umo or ":" not in umo:
+                return error_response("缺少有效的会话 UMO", status_code=400)
+            if umo not in hidden:
+                hidden.append(umo)
+                if len(hidden) > 500:
+                    hidden = hidden[-500:]
+        elif action == "show":
+            if not umo:
+                return error_response("缺少要恢复的会话 UMO", status_code=400)
+            hidden = [u for u in hidden if u != umo]
+        elif action == "clear":
+            hidden = []
+        else:
+            return error_response("action 必须是 hide / show / clear", status_code=400)
+        try:
+            saved = self.prefs.set_hidden_sessions(hidden)
+            self.prefs.save()
+        except Exception as e:
+            logger.error(f"[油价插件] 保存会话隐藏列表失败: {e}")
+            return error_response("配置写入失败，详见日志", status_code=500)
+        logger.info(f"[油价插件] 会话隐藏列表更新（{action}）：{len(saved)} 条")
+        return json_response({"ok": True, "hidden": saved, "hidden_count": len(saved)})
 
     async def _web_target_test(self):
         """向单个目标行立即发送一条测试消息（行内当前 id，无需先保存）。
@@ -1207,6 +1258,9 @@ class OilPricePlugin(Star):
             out = [
                 s for s in out if ":" not in s["umo"] or s["umo"].split(":", 1)[0] in active
             ]
+        hidden = set(self.prefs.hidden_sessions())
+        if hidden:  # 设置页手动隐藏的会话（oil_1012），仅影响展示，不动核心数据
+            out = [s for s in out if s["umo"] not in hidden]
         out.sort(key=lambda s: s.get("last") or "", reverse=True)
         return out
 

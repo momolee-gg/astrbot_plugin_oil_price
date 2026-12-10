@@ -386,6 +386,7 @@ def make_plugin(
     plugin_main.HISTORY_FILE = os.path.join(sub, "history.json")
     plugin_main.QUOTA_FILE = os.path.join(sub, "quota.json")
     plugin_main.EVENTS_FILE = os.path.join(sub, "events.json")
+    plugin_main.SESSIONS_FILE = os.path.join(sub, "sessions.json")
     plugin_main.TMP_DIR = os.path.join(sub, "tmp")
     cfg = config if config is not None else base_config(appkey=appkey)
     if gen_service is None and gen_installed:
@@ -4781,6 +4782,57 @@ class TestSeenSessionHandlers(unittest.IsolatedAsyncioTestCase):
         pl.store.record_seen_session("default:GroupMessage:10001", "老QQ群")
         data = json.loads((await pl._web_sessions_list()).body)
         self.assertEqual(data["sessions"][0]["umo"], "default:GroupMessage:10001")
+
+    async def test_s10_hidden_session_filtered_and_restorable(self):
+        """手动隐藏：列表不再返回该会话，且可一键恢复（只改插件配置）。"""
+        pl, _ctx, cfg = make_plugin(name="s10")
+        dead = "猫饼:GroupMessage:oc_dead"
+        keep = "猫饼:GroupMessage:oc_keep"
+        pl.store.record_seen_session(keep, "保留群")
+        pl.store.record_seen_session(dead, "死群")
+        with mock.patch.object(
+            plugin_main, "request", FakeRequest({"action": "hide", "umo": dead})
+        ):
+            resp = await pl._web_sessions_hide()
+        data = json.loads(resp.body)
+        self.assertTrue(data["ok"])
+        self.assertEqual(data["hidden"], [dead])
+        self.assertEqual(cfg["basic"]["hidden_sessions"], [dead])
+
+        listing = json.loads((await pl._web_sessions_list()).body)
+        self.assertEqual([s["umo"] for s in listing["sessions"]], [keep])
+        self.assertEqual(listing["hidden"], [dead])
+        self.assertEqual(listing["hidden_count"], 1)
+
+        with mock.patch.object(plugin_main, "request", FakeRequest({"action": "clear"})):
+            resp = await pl._web_sessions_hide()
+        self.assertTrue(json.loads(resp.body)["ok"])
+        listing2 = json.loads((await pl._web_sessions_list()).body)
+        self.assertEqual(len(listing2["sessions"]), 2)
+        self.assertEqual(listing2["hidden_count"], 0)
+
+    async def test_s11_hidden_session_api_validation(self):
+        """hide 缺 umo、action 非法 → 400；恢复单条走 show。"""
+        pl, _ctx, _cfg = make_plugin(name="s11")
+        with mock.patch.object(plugin_main, "request", FakeRequest({"action": "hide"})):
+            self.assertEqual((await pl._web_sessions_hide()).status_code, 400)
+        with mock.patch.object(plugin_main, "request", FakeRequest({"action": "nope"})):
+            self.assertEqual((await pl._web_sessions_hide()).status_code, 400)
+        umo = "猫饼:GroupMessage:oc_dead"
+        for action in ("hide", "show"):
+            with mock.patch.object(
+                plugin_main, "request", FakeRequest({"action": action, "umo": umo})
+            ):
+                await pl._web_sessions_hide()
+        self.assertEqual(pl.prefs.hidden_sessions(), [])
+
+    async def test_s12_hidden_sessions_cleaning(self):
+        """隐藏列表清洗：非 UMO 丢弃、去重、去空白。"""
+        pl, _ctx, _cfg = make_plugin(name="s12")
+        saved = pl.prefs.set_hidden_sessions(
+            ["", None, "abc", " 猫饼:GroupMessage:oc1 ", "猫饼:GroupMessage:oc1"]
+        )
+        self.assertEqual(saved, ["猫饼:GroupMessage:oc1"])
 
 
 # ======================= 真实 API 冒烟（可选） =======================

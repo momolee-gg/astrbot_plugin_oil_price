@@ -27,6 +27,8 @@ _GEN_STYLE_NAME_MAX = 20
 _GEN_STYLE_TEXT_MAX = 600
 # 勾选启用的风格数下限：低于此值视为配置不完整，生图时兜底用全部风格
 _GEN_STYLE_MIN_ENABLED = 4
+# 设置页手动隐藏的会话 UMO 上限（防配置无限膨胀）
+_HIDDEN_SESSIONS_MAX = 500
 
 _log = logging.getLogger(__name__)
 _on_change_warned = False
@@ -135,6 +137,35 @@ class Prefs:
             )
             return styles
         return pool
+
+    def hidden_sessions(self) -> list:
+        """设置页里被手动隐藏的会话 UMO（oil_1012）。
+
+        只影响「从记录会话选择」列表的展示，不修改 AstrBot 核心数据。
+        """
+        raw = self._get("basic", "hidden_sessions", None)
+        if not isinstance(raw, list):
+            return []
+        out = []
+        for umo in raw:
+            umo = str(umo or "").strip()
+            if ":" in umo and umo not in out:
+                out.append(umo)
+            if len(out) >= _HIDDEN_SESSIONS_MAX:
+                break
+        return out
+
+    def set_hidden_sessions(self, umos) -> list:
+        """覆盖隐藏列表（清洗后落盘），返回写入后的列表。"""
+        cleaned = []
+        for umo in umos or []:
+            umo = str(umo or "").strip()
+            if ":" in umo and umo not in cleaned:
+                cleaned.append(umo)
+            if len(cleaned) >= _HIDDEN_SESSIONS_MAX:
+                break
+        self._section("basic")["hidden_sessions"] = cleaned
+        return cleaned
 
     def push_frequency(self) -> str:
         """推送频率：daily=每日 / weekly=每周 / off=关闭常规推送（调价提醒独立生效）。

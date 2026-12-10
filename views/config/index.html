@@ -180,6 +180,19 @@
   .session-item b { font-weight: 600; white-space: nowrap; }
   .session-umo { color: var(--sub); font-size: 12px; word-break: break-all; }
   .session-empty { color: var(--sub); font-size: 13px; padding: 8px 4px; }
+  /* 会话隐藏（oil_1012）：鼠标悬停显示，只影响本面板展示，不删 AstrBot 记录 */
+  .session-hide {
+    flex: 0 0 auto; margin-left: auto; background: transparent; color: var(--sub);
+    border: 1px solid var(--line); border-radius: 7px; padding: 2px 8px;
+    font-size: 12px; cursor: pointer; font-weight: 400; opacity: 0;
+    transition: opacity .15s ease;
+  }
+  .session-item:hover .session-hide { opacity: 1; }
+  .session-hide:hover { color: var(--err); border-color: var(--err); }
+  .session-foot {
+    display: flex; align-items: center; gap: 8px; padding: 6px 4px 2px;
+    color: var(--sub); font-size: 12px;
+  }
 
   /* 查询省份记忆管理 */
   .pref-empty { color: var(--sub); font-size: 13px; padding: 6px 0; }
@@ -351,7 +364,7 @@
 
     <div class="field">
       <div class="label">📋 从记录会话选择（可选辅助）</div>
-      <div class="hint">机器人已记录的会话来源（AstrBot 核心记录，打开即有历史数据），按机器人分组；点选即添加为目标行（群/私自动归类，调度跟随默认）。已删除平台（如早期 QQ）的旧记录不再列出。webhook 等非 UMO 目标仍需手动添加</div>
+      <div class="hint">机器人已记录的会话来源（AstrBot 核心记录，打开即有历史数据），按机器人分组；点选即添加为目标行（群/私自动归类，调度跟随默认）。已删除平台的旧记录不再列出；没人用的会话可点右侧「隐藏」去掉（只影响本面板，可恢复）。webhook 等非 UMO 目标仍需手动添加</div>
       <button type="button" class="ghost" id="sessionPickBtn">📋 展开会话列表</button>
       <div id="sessionPickPanel" class="pick-panel hidden">
         <div class="pick-bots" id="pickBots"></div>
@@ -644,6 +657,8 @@
   let seenSessions = [];
   let pickBot = "";
   let sessionsLoaded = false;
+  // 设置页手动隐藏的会话（oil_1012：只在本插件面板过滤，不动 AstrBot 数据）
+  let hiddenSessions = [];
 
   function escHtml(s) {
     return String(s == null ? "" : s).replace(/[&<>"']/g, (c) => ({
@@ -678,6 +693,32 @@
     bots.forEach((b) => mk(b, b));
   }
 
+  function sessionFooter(box) {
+    if (!hiddenSessions.length) return;
+    const foot = document.createElement("div");
+    foot.className = "session-foot";
+    const text = document.createElement("span");
+    text.textContent = "已隐藏 " + hiddenSessions.length + " 条";
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "ghost";
+    btn.textContent = "恢复全部";
+    btn.addEventListener("click", async () => {
+      try {
+        const res = await bridge.apiPost("sessions/hide", { action: "clear" });
+        hiddenSessions = res.hidden || [];
+        await loadSessions(true);
+        renderPickBots();
+        renderSessionList();
+        setStatus("已恢复全部隐藏会话", "ok");
+      } catch (e) {
+        setStatus("恢复失败：" + e.message, "err");
+      }
+    });
+    foot.append(text, btn);
+    box.appendChild(foot);
+  }
+
   function renderSessionList() {
     const box = $("sessionPickList");
     box.innerHTML = "";
@@ -689,8 +730,13 @@
       return (s.umo + " " + (s.label || "")).toLowerCase().includes(kw);
     });
     if (!items.length) {
-      box.innerHTML =
-        '<div class="session-empty">机器人尚无会话记录（收到消息后 AstrBot 会自动登记会话来源）</div>';
+      const empty = document.createElement("div");
+      empty.className = "session-empty";
+      empty.textContent = hiddenSessions.length
+        ? "当前筛选下没有可见会话（已隐藏 " + hiddenSessions.length + " 条）"
+        : "机器人尚无会话记录（收到消息后 AstrBot 会自动登记会话来源）";
+      box.appendChild(empty);
+      sessionFooter(box);
       return;
     }
     items.forEach((s) => {
@@ -700,6 +746,25 @@
       row.innerHTML =
         '<span class="chip">' + badge + '</span><b>' + escHtml(s.label || "未命名")
         + '</b><span class="session-umo">' + escHtml(s.umo) + '</span>';
+      const hide = document.createElement("button");
+      hide.type = "button";
+      hide.className = "session-hide";
+      hide.title = "从本面板隐藏（不删除 AstrBot 记录，可恢复）";
+      hide.textContent = "隐藏";
+      hide.addEventListener("click", async (ev) => {
+        ev.stopPropagation();
+        try {
+          const res = await bridge.apiPost("sessions/hide", { action: "hide", umo: s.umo });
+          hiddenSessions = res.hidden || [];
+          seenSessions = seenSessions.filter((x) => x.umo !== s.umo);
+          renderPickBots();
+          renderSessionList();
+          setStatus("已隐藏会话：" + (s.label || s.umo), "ok");
+        } catch (e) {
+          setStatus("隐藏失败：" + e.message, "err");
+        }
+      });
+      row.appendChild(hide);
       row.addEventListener("click", () => {
         const target = s.kind === "group" ? "groupRows" : "privRows";
         addPushRow(target, { id: s.umo, name: s.label || "", frequency: "", time: "", limit: null });
@@ -708,6 +773,7 @@
       });
       box.appendChild(row);
     });
+    sessionFooter(box);
   }
 
   async function loadSessions(force) {
@@ -715,6 +781,7 @@
     try {
       const res = await bridge.apiGet("sessions/list");
       seenSessions = res.sessions || [];
+      hiddenSessions = res.hidden || [];
       sessionsLoaded = true;
     } catch (e) {
       seenSessions = [];
