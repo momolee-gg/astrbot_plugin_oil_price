@@ -21,8 +21,12 @@ from .modules.constants import (
 _ROW_WEEKLY_RE = re.compile(r"^weekly:([0-6])$")
 _ROW_TIME_RE = re.compile(r"^([01]?\d|2[0-3]):([0-5]\d)$")
 
+# 旧版生图默认值（自建生图端点时代的兜底模型名）：升级后按空串=自动路由处理
+LEGACY_GEN_MODEL = "qwen-image-3.0"
+
 _log = logging.getLogger(__name__)
 _on_change_warned = False
+_legacy_gen_model_warned = False
 
 
 class Prefs:
@@ -50,11 +54,38 @@ class Prefs:
         return bool(self.app_key())
 
     def gen_model(self) -> str:
-        """生图模型名（跑在 bot 已配置模型平台的生图端点上）。"""
-        return str(self._get("api", "gen_model", "") or "").strip() or "qwen-image-3.0"
+        """生图插件的模型覆盖（留空=由生图插件按自己的优先级路由）。
+
+        旧版本的默认值为 qwen-image-3.0（自建生图端点时代的兜底模型名），
+        升级后按空串处理=交给生图插件自动路由——否则旧模型名会被发给对方，
+        导致每次生图都失败并回退文字。其余（用户显式填写的）模型名照常透传。
+        """
+        global _legacy_gen_model_warned
+        v = str(self._get("api", "gen_model", "") or "").strip()
+        if v == LEGACY_GEN_MODEL:
+            if not _legacy_gen_model_warned:
+                _legacy_gen_model_warned = True
+                _log.info(
+                    f"[油价插件] 检测到旧默认生图模型 {LEGACY_GEN_MODEL}，"
+                    "已按自动路由处理；如需指定请到设置页填写"
+                )
+            return ""
+        return v
+
+    def gen_provider(self) -> str:
+        """生图插件的供应商覆盖（留空=由生图插件按自己的优先级路由）。"""
+        return str(self._get("api", "gen_provider", "") or "").strip()
+
+    def gen_timeout(self) -> int:
+        """等待生图任务完成的超时秒数（30~600，越界回退默认）。"""
+        try:
+            v = int(self._get("api", "gen_timeout", 180))
+        except (TypeError, ValueError):
+            return 180
+        return v if 30 <= v <= 600 else 180
 
     def gen_enable(self) -> bool:
-        """图片消息开关：开且生图端点可用才发图片，否则只发文字。"""
+        """图片消息开关：开且生图插件可用才发图片，否则只发文字。"""
         return bool(self._get("api", "gen_enable", True))
 
     def gen_cache(self) -> bool:
@@ -284,6 +315,8 @@ class Prefs:
             "gen_enable": self.gen_enable(),
             "gen_cache": self.gen_cache(),
             "gen_model": self.gen_model(),
+            "gen_provider": self.gen_provider(),
+            "gen_timeout": self.gen_timeout(),
             "push_group_targets": self._stored_push_rows("push_group_targets"),
             "push_private_targets": self._stored_push_rows("push_private_targets"),
             "user_daily_limit": self.user_daily_limit(),
@@ -358,7 +391,7 @@ class Prefs:
             else str(auto_prov).lower() in ("1", "true", "on")
         )
 
-        # 图片消息开关与生图模型
+        # 图片消息开关与生图插件参数（模型/供应商留空=由生图插件自己路由）
         gen_enable = payload.get("gen_enable", True)
         gen_enable = (
             bool(gen_enable)
@@ -372,6 +405,19 @@ class Prefs:
             else str(gen_cache).lower() in ("1", "true", "on")
         )
         gen_model = str(payload.get("gen_model", "") or "").strip()
+        gen_provider = str(payload.get("gen_provider", "") or "").strip()
+        # 生图超时：缺省/空=沿用当前值；非法值给出错误提示并拒绝本次提交
+        gen_timeout = None
+        gen_timeout_raw = payload.get("gen_timeout", None)
+        if gen_timeout_raw not in (None, ""):
+            try:
+                gen_timeout = int(gen_timeout_raw)
+            except (TypeError, ValueError):
+                errors.append("生图超时秒数必须是整数")
+            else:
+                if not 30 <= gen_timeout <= 600:
+                    errors.append("生图超时秒数需在 30~600 之间")
+                    gen_timeout = None
 
         # 通用推送目标行（oil_1010）：{id, frequency, time, limit}，
         # id 格式自动识别平台；frequency/time 留空跟随全局默认调度
@@ -474,6 +520,9 @@ class Prefs:
         api["gen_enable"] = gen_enable
         api["gen_cache"] = gen_cache
         api["gen_model"] = gen_model
+        api["gen_provider"] = gen_provider
+        if gen_timeout is not None:
+            api["gen_timeout"] = gen_timeout
         return []
 
     def save(self) -> None:

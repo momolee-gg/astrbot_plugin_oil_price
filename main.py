@@ -9,7 +9,9 @@
   modules/storage.py     本地存储（查询历史 / 用户配额 / 查询偏好事件）
   modules/reporting.py   文字文案（单省报告 / 多省速览 / 倒计时 / 上涨提醒）
   modules/charts.py      PIL 渲染（单油卡 / 结算单 / 折线图）
-  modules/genimage.py    AI 生图（当天文字消息 → 提示词 → bot 已配置模型的生图端点）
+  modules/genimage.py    海报提示词与风格库（图文同源，文字消息 → 提示词）
+  modules/genservice.py  生图后端（对接 astrbot_plugin_gemini_image_generation 的
+                         公开 API v1：提交任务 → 等结果 → 落盘 PNG）
   config.py              配置读写与校验（Prefs，唯一配置访问层）
   main.py                插件入口：指令编排、定时推送（每日/每月）、统计与设置页 API
 
@@ -27,6 +29,7 @@ import json
 import os
 import sqlite3
 import time
+from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 
@@ -46,6 +49,7 @@ from .modules import (
     feishu,
     forecast,
     genimage,
+    genservice,
     pushtarget,
     reporting,
 )
@@ -74,6 +78,30 @@ NO_KEY_HINT = (
     "⚠️ 尚未配置 ShowAPI appKey，插件功能未启用。\n"
     "请在管理面板侧边栏「油价设置」页填写后保存。"
 )
+
+
+@dataclass
+class PosterPlan:
+    """一次「出图 + 发送」的编排计划（推送/公告/提醒三条路径共用）。
+
+    text        图文同源文案（同时也是生图提示词的来源与当日缓存键）
+    base_name   缓存键前缀（ai_江苏 / ai_multi / ai_remind_* / ai_official_*）
+    date        日期（缓存按日失效）
+    provs       省份集（写进缓存 sidecar 便于排查）
+    img_rows    可收图的目标行（umo 行）
+    text_rows   仅文字的目标行（feishu_webhook 行）
+    text_first  True=先发文字再发图片（单省形态）；False=仅发图片（多省形态）
+    fallback_text 出图失败时的回退文案（各调用方沿用自身语义）
+    """
+
+    text: str
+    base_name: str
+    date: str
+    provs: list = field(default_factory=list)
+    img_rows: list = field(default_factory=list)
+    text_rows: list = field(default_factory=list)
+    text_first: bool = True
+    fallback_text: str = ""
 
 
 @register(
@@ -287,8 +315,14 @@ class OilPricePlugin(Star):
         return genimage.STYLES[idx]["text"]
 
     def _image_ready(self) -> bool:
-        """图片消息开关：gen_enable 开且 bot 配置的 provider 里有生图端点。"""
-        return bool(self.prefs.gen_enable() and self._gen_endpoints())
+        """图片消息开关：gen_enable 开且生图插件已装且已启用。
+
+        同步廉价判定；服务未就绪/队列满等运行期问题在真正提交任务时暴露，
+        由出图失败分支回退文字版。
+        """
+        if not self.prefs.gen_enable():
+            return False
+        return self._gen_service() is not None
 
     # ================= 推送轮（oil_1001：常规推送 + 调价提醒，按省份集分组） =================
 
@@ -451,7 +485,7 @@ class OilPricePlugin(Star):
         """调价预告（相位①②，F6）：距窗口剩余 1~N 天时发一条**推算口径**提醒，
         每日每目标行至多一条（状态键=行标识::省集，oil_1010）；窗口日（剩余 0 天）
         不发——当天由官方公告推送接管（oil_1008，措辞「预计/已公告」严格分型）。
-        文案含每省倒计时与当前油价明细。gen_enable 开且端点可用走 AI 海报
+        文案含每省倒计时与当前油价明细。gen_enable 开且生图插件可用走 AI 海报
         （单省=文字+图片、多省=仅图片），失败回退纯文字；图片能力按行判定
         （umo 行可收图、webhook 行仅文字）。与常规播报完全独立（oil_1011 去抑制）。
         """
@@ -491,31 +525,18 @@ class OilPricePlugin(Star):
         img_rows, text_only = [], []
         for r in targets:
             (img_rows if self._row_image_capable(r) else text_only).append(r)
-        try:
-            if not img_rows or not self._image_ready():
-                await self._push_text(text, targets)
-            elif len(rows) == 1:
-                path = await self.get_or_gen_image(
-                    text,
-                    f"ai_remind_{rows[0][0]}",
-                    today,
-                    provs=[rows[0][0]],
-                )
-                await self._push_text(text, targets)
-                await self._push_image(path, img_rows)
-            else:
-                path = await self.get_or_gen_image(
-                    text,
-                    "ai_remind_multi",
-                    today,
-                    provs=[p for p, _ in rows],
-                )
-                await self._push_image(path, img_rows)
-                if text_only:
-                    await self._push_text(text, text_only)
-        except Exception as e:
-            logger.error(f"[油价插件] 调价提醒出图失败，回退文字: {e}")
-            await self._push_text(text, targets)
+        single = len(rows) == 1
+        plan = PosterPlan(
+            text=text,
+            base_name=f"ai_remind_{rows[0][0]}" if single else "ai_remind_multi",
+            date=today,
+            provs=[rows[0][0]] if single else [p for p, _ in rows],
+            img_rows=img_rows,
+            text_rows=text_only,
+            text_first=single,
+            fallback_text=text,
+        )
+        await self._publish(plan)
         st = self._load_push_state()
         st.setdefault("remind_done", {})[state_key] = today
         self._save_push_state(st)
@@ -591,33 +612,21 @@ class OilPricePlugin(Star):
                 if done.get(done_key) == today:
                     continue
                 try:
-                    image_ok = self._image_ready() and self._row_image_capable(row)
-                    if not image_ok:
-                        await self._push_text(text, [row])
-                    else:
-                        text_sent = False
-                        try:
-                            if len(data) == 1:
-                                path = await self.get_or_gen_image(
-                                    text,
-                                    f"ai_official_{data[0][0]}",
-                                    today,
-                                    provs=[data[0][0]],
-                                )
-                                await self._push_text(text, [row])
-                                text_sent = True
-                            else:
-                                path = await self.get_or_gen_image(
-                                    text,
-                                    "ai_official_multi",
-                                    today,
-                                    provs=[p for p, _ in data],
-                                )
-                            await self._push_image(path, [row])
-                        except Exception as e:
-                            logger.error(f"[油价插件] 官方公告出图失败，回退文字: {e}")
-                            if not text_sent:
-                                await self._push_text(text, [row])
+                    single = len(data) == 1
+                    img_capable = self._row_image_capable(row)
+                    plan = PosterPlan(
+                        text=text,
+                        base_name=(
+                            f"ai_official_{data[0][0]}" if single else "ai_official_multi"
+                        ),
+                        date=today,
+                        provs=[data[0][0]] if single else [p for p, _ in data],
+                        img_rows=[row] if img_capable else [],
+                        text_rows=[] if img_capable else [row],
+                        text_first=single,
+                        fallback_text=text,
+                    )
+                    await self._publish(plan)
                     done[done_key] = today
                     # 逐集逐行落盘：出错/进程重启不重复发送已完成的行。
                     self._save_push_state(st)
@@ -634,8 +643,8 @@ class OilPricePlugin(Star):
         口径（oil_1011）：mode_info 未显式传入时按 _resolve_mode 判定——
         last（≤2 天，警报标题）/ forecast / official（窗口日）/ neutral
         （>2 天且预测不可得，中性回退）。
-        图片消息开关（gen_enable）：开且生图端点可用 → 单省=文字+图片两条，
-        多省=仅图片；关或端点不可用 → 只发文字版。出图失败自动回退文字，不断播。
+        图片消息开关（gen_enable）：开且生图插件可用 → 单省=文字+图片两条，
+        多省=仅图片；关或插件不可用 → 只发文字版。出图失败自动回退文字，不断播。
         图片能力按行判定（oil_1010）：umo 行可收图（适配器发送）、webhook 行仅文字；
         多省仅图片时 webhook 行改收速览文字。
         """
@@ -645,42 +654,30 @@ class OilPricePlugin(Star):
         mode, fc = mode_info
         targets = targets if targets is not None else self.prefs.push_rows()
         img_rows = [r for r in targets if self._row_image_capable(r)]
-        send_image = self._image_ready() and bool(img_rows)
-        if not send_image:
+        text_rows = [r for r in targets if not self._row_image_capable(r)]
+        if not img_rows or not self._image_ready():
             logger.info("[油价插件] 图片消息未开启或无可用图片目标，本次仅发文字")
-        try:
-            if len(rows) == 1:
-                prov, data = rows[0]
-                text = self._report_text(prov, data, mode_info=mode_info)
-                if send_image:
-                    path = await self.get_or_gen_image(
-                        text, f"ai_{prov}", today, provs=[prov]
-                    )
-                    await self._push_text(text, targets)
-                    await self._push_image(path, img_rows)
-                else:
-                    await self._push_text(text, targets)
-            else:
-                text = reporting.build_multi_text(
-                    rows, self.prefs.default_fuels(), mode=mode, forecast=fc
-                )
-                if send_image:
-                    path = await self.get_or_gen_image(
-                        text, "ai_multi", today, provs=[p for p, _ in rows]
-                    )
-                    await self._push_image(path, img_rows)
-                    # 仅文字行收不到图片，补发速览文字（图片行保持仅图片）
-                    text_only = [r for r in targets if not self._row_image_capable(r)]
-                    await self._push_text(text, text_only)
-                else:
-                    await self._push_text(text, targets)
-        except Exception as e:
-            logger.error(f"[油价插件] 出图失败，改用文字推送: {e}")
-            await self._push_text(
-                self._fallback_text(rows, mode_info=mode_info)
-                + "\n\n⚠️ 海报生成失败，已回退文字版",
-                targets,
+        single = len(rows) == 1
+        if single:
+            prov, data = rows[0]
+            text = self._report_text(prov, data, mode_info=mode_info)
+            base_name, provs = f"ai_{prov}", [prov]
+        else:
+            text = reporting.build_multi_text(
+                rows, self.prefs.default_fuels(), mode=mode, forecast=fc
             )
+            base_name, provs = "ai_multi", [p for p, _ in rows]
+        plan = PosterPlan(
+            text=text,
+            base_name=base_name,
+            date=today,
+            provs=provs,
+            img_rows=img_rows,
+            text_rows=text_rows,
+            text_first=single,
+            fallback_text=self._fallback_text(rows, mode_info=mode_info),
+        )
+        await self._publish(plan)
 
     async def _daily_push(self):
         """立即按当前配置对全部目标执行一轮常规内容推送
@@ -781,28 +778,17 @@ class OilPricePlugin(Star):
             rows, self.prefs.default_fuels(), mode=mode, forecast=fc
         )
 
-    def _gen_endpoints(self) -> list:
-        """从 bot 已配置的模型提供者提取生图端点，正在使用的排最前。"""
-        provs = []
+    def _gen_service(self):
+        """取生图插件的服务实例（每次现取，不缓存）。
+
+        对方服务被重载/卸载后旧实例永久关闭，缓存会拿到死实例；
+        取不到（未安装/未启用/协议不符）返回 None，调用方回退文字版。
+        """
         try:
-            using = self.context.get_using_provider()
-            if using is not None:
-                provs.append(using)
-        except Exception:
-            pass
-        try:
-            for p in self.context.get_all_providers():
-                if p is not None and p not in provs:
-                    provs.append(p)
-        except Exception:
-            pass
-        eps = []
-        for p in provs:
-            cfg = getattr(p, "provider_config", None) or {}
-            for ep in genimage.endpoints_from_provider_config(cfg):
-                if ep not in eps:
-                    eps.append(ep)
-        return eps
+            return genservice.resolve_service(self.context)
+        except Exception as e:
+            logger.error(f"[油价插件] 获取生图插件服务失败: {e}")
+            return None
 
     def _parse_province_args(self, event: AstrMessageEvent, province: str) -> list:
         """解析 /今日油价 的省份参数：支持多省空格分隔（如 /今日油价 广东 江苏）。
@@ -863,13 +849,16 @@ class OilPricePlugin(Star):
             logger.warning(f"[油价插件] 缓存元数据写入失败（不影响本次发图）: {e}")
 
     async def get_or_gen_image(
-        self, text: str, base_name: str, date: str, provs: list = None
+        self, text: str, base_name: str, date: str, provs: list = None, umo: str = None
     ) -> str:
         """海报统一入口：当日缓存命中直接复用（秒回、零成本），未命中才真实生图。
 
         base_name 如 ai_江苏 / ai_multi / ai_remind_江苏 / ai_remind_multi，
         最终文件名 `{base}_{date}_{hash8}.png`——内容寻址使不同省集/文案天然
         各自成键，互不覆盖。
+
+        生图走外部生图插件的公开 API v1（modules/genservice）：插件未安装/未启用
+        时抛 GenServiceError，由调用方回退文字版。
         """
         if not self.prefs.gen_enable():
             raise genimage.GenImageError("图片消息已关闭（gen_enable=false）")
@@ -880,17 +869,59 @@ class OilPricePlugin(Star):
                 return cached
         style = self._daily_style(date)
         prompt = genimage.prompt_from_text(text, style=style)
-        path = await asyncio.to_thread(
-            genimage.generate,
+        service = self._gen_service()
+        if service is None:
+            raise genservice.GenServiceError(
+                "未检测到生图插件"
+                f"（{genservice.TARGET_PLUGIN}）：请在 AstrBot 插件页安装并启用"
+            )
+        path = await genservice.generate(
+            service,
             prompt,
-            self._gen_endpoints(),
-            self.prefs.gen_model(),
             out_dir=TMP_DIR,
             name=f"{base_name}_{date}_{self._text_hash(text)[:8]}.png",
+            timeout=self.prefs.gen_timeout(),
+            provider=self.prefs.gen_provider(),
+            model=self.prefs.gen_model(),
+            umo=umo or None,
         )
         if self.prefs.gen_cache():
             self._cache_store(path, text, style, provs or [])
         return path
+
+    # ================= 海报编排（出图 + 发送，三条路径共用） =================
+
+    async def _publish(self, plan: PosterPlan):
+        """按计划出图并发送：生图与发送各自独立兜底。
+
+        1) 无可收图目标或生图插件不可用 → 只发文字；
+        2) 生图失败 → 只发一条回退文字（带失败提示），不重复发第二遍文字；
+        3) 发送阶段异常只记日志，**不再触发文字回退**（避免同一内容发两次）。
+        """
+        all_rows = list(plan.img_rows) + list(plan.text_rows)
+        if not plan.img_rows or not self._image_ready():
+            await self._push_text(plan.text, all_rows)
+            return
+        try:
+            path = await self.get_or_gen_image(
+                plan.text, plan.base_name, plan.date, provs=plan.provs
+            )
+        except Exception as e:
+            logger.error(f"[油价插件] 出图失败，改用文字推送: {e}")
+            await self._push_text(
+                plan.fallback_text + "\n\n⚠️ 海报生成失败，已回退文字版", all_rows
+            )
+            return
+        try:
+            if plan.text_first:
+                await self._push_text(plan.text, all_rows)
+                await self._push_image(path, plan.img_rows)
+            else:
+                await self._push_image(path, plan.img_rows)
+                if plan.text_rows:
+                    await self._push_text(plan.text, plan.text_rows)
+        except Exception as e:
+            logger.error(f"[油价插件] 海报发送异常（已生成，不再回退文字避免重复）: {e}")
 
     # ================= 推送通道 =================
 
@@ -1265,8 +1296,9 @@ class OilPricePlugin(Star):
         mode_info = await self._resolve_mode(rows, today)
         if not self._image_ready():
             hint = (
-                "（图片消息未开启或未配置生图端点，已发文字版。"
-                "请到 WebUI「油价设置」开启图片消息并确认 bot 已配置模型）"
+                "（图片消息未开启或未检测到生图插件，已发文字版。"
+                "请到 WebUI「油价设置」开启图片消息，并安装启用生图插件"
+                f"（{genservice.TARGET_PLUGIN}））"
             )
             yield event.plain_result(
                 self._fallback_text(rows, alarm=False, mode_info=mode_info) + hint
@@ -1296,7 +1328,11 @@ class OilPricePlugin(Star):
         )
         try:
             path = await self.get_or_gen_image(
-                poster_text, base_name, today, provs=poster_provs
+                poster_text,
+                base_name,
+                today,
+                provs=poster_provs,
+                umo=str(getattr(event, "unified_msg_origin", "") or ""),
             )
             yield event.chain_result([BotImage.fromFileSystem(path)])
         except Exception as e:

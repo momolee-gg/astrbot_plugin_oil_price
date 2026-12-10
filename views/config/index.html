@@ -306,7 +306,7 @@
 
     <div class="field">
       <div class="label">🖼️ 图片消息开关</div>
-      <div class="hint">开启后推送与 /今日油价 发送 AI 生成的图片（每天随机换一种风格，不连续重复）；关闭后只发文字。生图失败自动回退文字</div>
+      <div class="hint">开启后推送与 /今日油价 发送 AI 生成的图片（每天随机换一种风格，不连续重复）；关闭后只发文字。生图失败自动回退文字（需已安装并启用生图插件 astrbot_plugin_gemini_image_generation）</div>
       <label class="switch">
         <input type="checkbox" id="gen_enable">
         <span class="track"></span>
@@ -401,9 +401,26 @@
     </div>
 
     <div class="field">
-      <div class="label">🎨 生图模型（兜底值）</div>
-      <div class="hint">各生图端点优先使用该模型平台在 bot 里配置的模型名（如百炼 qwen-image-3.0、中转 gpt-image-2.5），未配置模型的端点才用这里的兜底值；全部不可用时不发图片，只发文字</div>
-      <input type="text" id="gen_model" autocomplete="off" spellcheck="false" placeholder="qwen-image-3.0">
+      <div class="label">🎨 生图模型覆盖（留空=自动）</div>
+      <div class="hint">交给生图插件 astrbot_plugin_gemini_image_generation 的模型名；留空表示由该插件按自己的优先级自动路由</div>
+      <input type="text" id="gen_model" autocomplete="off" spellcheck="false" placeholder="留空=自动路由">
+    </div>
+
+    <div class="field">
+      <div class="label">🧩 生图供应商覆盖（留空=自动）</div>
+      <div class="hint">指定生图插件使用哪个供应商；留空表示由该插件按自己的优先级自动路由</div>
+      <input type="text" id="gen_provider" autocomplete="off" spellcheck="false" placeholder="留空=自动路由">
+    </div>
+
+    <div class="field">
+      <div class="label">⏳ 生图等待超时（秒）</div>
+      <div class="hint">等待生图任务完成的秒数上限（30~600）；超时按生成失败处理并回退文字版</div>
+      <input type="number" id="gen_timeout" min="30" max="600" step="10" placeholder="180">
+    </div>
+
+    <div class="field">
+      <div class="label">🧩 生图插件依赖</div>
+      <div class="hint">图片消息依赖生图插件 astrbot_plugin_gemini_image_generation（需在 AstrBot 插件页安装并启用）；未安装或未启用时自动回退纯文字</div>
     </div>
 
     <div class="field">
@@ -825,6 +842,8 @@
     $("gen_enable").checked = cfg.gen_enable !== false;
     $("gen_cache").checked = cfg.gen_cache !== false;
     $("gen_model").value = cfg.gen_model || "";
+    $("gen_provider").value = cfg.gen_provider || "";
+    $("gen_timeout").value = String(cfg.gen_timeout == null ? 180 : cfg.gen_timeout);
     syncFrequencyUI();
     $("monthly_push").checked = cfg.monthly_push !== false;
     $("privRows").innerHTML = "";
@@ -858,6 +877,8 @@
       gen_enable: $("gen_enable").checked,
       gen_cache: $("gen_cache").checked,
       gen_model: $("gen_model").value.trim(),
+      gen_provider: $("gen_provider").value.trim(),
+      gen_timeout: parseInt($("gen_timeout").value || "180", 10),
       push_group_targets: collectPushRows("groupRows"),
       push_private_targets: collectPushRows("privRows"),
       user_daily_limit: parseInt($("user_daily_limit").value || "0", 10),

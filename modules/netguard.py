@@ -58,17 +58,22 @@ def guarded_request(
     timeout: float,
     body: bytes = None,
     headers: dict = None,
+    resp_headers: dict = None,
 ) -> tuple:
     """经守卫发起一次 HTTPS 请求，返回 (HTTP 状态码, 响应体 bytes)。
 
     先解析校验（拒绝内网/非公网解析），再按校验后的 IP 直连（SNI/证书仍校验
     原主机名，阻断 DNS rebinding）；网络层异常原样抛出，由调用方包装。
+    resp_headers 不为空时把响应头（小写键名）填入该字典，供调用方处理重定向。
     """
     dial_ip = resolve_public_ip(host, port)
     conn = SNISafeConnection(dial_ip, sni=host, port=port, timeout=timeout)
     try:
         conn.request(method, path, body=body, headers=headers or {})
         resp = conn.getresponse()
-        return resp.status, resp.read()
+        raw = resp.read()
+        if resp_headers is not None:
+            resp_headers.update({k.lower(): v for k, v in resp.getheaders()})
+        return resp.status, raw
     finally:
         conn.close()

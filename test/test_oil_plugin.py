@@ -19,6 +19,7 @@ import json
 import os
 import shutil
 import sys
+import tempfile
 import time
 import unittest
 from datetime import datetime, timedelta
@@ -40,6 +41,7 @@ from astrbot_plugin_oil_price.modules import (
     charts,
     datasource,
     feishu,
+    genservice,
     netguard,
     pushtarget,
     reporting,
@@ -51,16 +53,171 @@ from astrbot_plugin_oil_price.modules.storage import Store
 
 
 class MockProvider:
-    """模拟 bot 已配置的模型提供者（生图端点来源）。"""
+    """模拟 bot 已配置的模型提供者（插件已不再用它找生图端点，仅保留兼容）。"""
 
     def __init__(self, api_base="https://example.invalid/api/v4"):
         self.provider_config = {"key": ["test-img-key"], "api_base": api_base}
 
 
+class FakePluginServiceError(RuntimeError):
+    """模拟对方服务的 PluginServiceError：带稳定错误码 code。"""
+
+    def __init__(self, code: str, message: str = ""):
+        super().__init__(message or code)
+        self.code = code
+
+
+class FakeStarMeta:
+    """模拟 AstrBot 的 StarMetadata（name / activated / star_cls）。"""
+
+    def __init__(self, name: str, star_cls, activated: bool = True):
+        self.name = name
+        self.star_cls = star_cls
+        self.activated = activated
+
+
+class FakeStarCls:
+    """模拟对方插件类：get_service(api_version=1) 返回假服务实例。"""
+
+    def __init__(self, service):
+        self.service = service
+        self.api_versions = []
+
+    def get_service(self, api_version: int = 1):
+        self.api_versions.append(api_version)
+        return self.service
+
+
+class FakeImageService:
+    """外部生图插件 API v1 的假实现。
+
+    可编排的行为（mode）：
+      ok              成功，image_paths 给出本地源图
+      failed          任务失败（status=failed）
+      partial_success 部分成功（status=partial_success，仍带图）
+      url_only        只有 image_urls（走下载兜底）
+      not_ready       首次 submit 抛 not_ready，wait_ready 后重试成功
+      error           submit 直接抛指定错误码（queue_full 等）
+      timeout         wait_task 超时（抛 TimeoutError）
+    """
+
+    def __init__(
+        self,
+        mode: str = "ok",
+        src_image: str = None,
+        image_url: str = None,
+        error_code: str = "",
+        error_message: str = "",
+        task_id: str = "task-1",
+    ):
+        self.mode = mode
+        self.src_image = src_image if src_image is not None else _fake_src_png()
+        self.image_url = image_url
+        self.error_code = error_code
+        self.error_message = error_message
+        self.task_id = task_id
+        self.submits = []  # submit 的入参记录
+        self.cancelled = []  # 被取消的 task_id
+        self.ready_calls = 0
+        self.closed = False
+        self._submit_count = 0
+
+    # ---------- 服务接口 ----------
+
+    def get_status(self) -> dict:
+        return {
+            "protocol_version": 1,
+            "status": "ready",
+            "accepting_tasks": True,
+            "active_tasks": 0,
+            "queued_tasks": 0,
+        }
+
+    async def wait_ready(self, timeout: float = None):
+        self.ready_calls += 1
+        return True
+
+    def capabilities(self) -> dict:
+        return {
+            "api_version": 1,
+            "features": ["image_generation"],
+            "max_images_per_task": 4,
+            "providers": [{"name": "gemini", "capabilities": ["image_generation"]}],
+        }
+
+    async def submit(self, **kwargs) -> dict:
+        self.submits.append(kwargs)
+        self._submit_count += 1
+        if self.mode == "error":
+            raise FakePluginServiceError(self.error_code, self.error_message)
+        if self.mode == "not_ready" and self._submit_count == 1:
+            raise FakePluginServiceError("not_ready", "服务初始化中")
+        return {
+            "task_id": self.task_id,
+            "status": "queued",
+            "instance_id": "fake-instance",
+        }
+
+    async def get_task(self, task_id: str, *, plugin_id: str) -> dict:
+        return self._record()
+
+    async def wait_task(
+        self, task_id: str, *, plugin_id: str, timeout: float = None
+    ) -> dict:
+        if self.mode == "timeout":
+            raise TimeoutError("等待生图任务超时")
+        return self._record()
+
+    async def cancel_task(self, task_id: str, *, plugin_id: str):
+        self.cancelled.append(task_id)
+
+    async def remove_callback(self, task_id: str, *, plugin_id: str):
+        return None
+
+    async def close(self):
+        self.closed = True
+
+    # ---------- 内部 ----------
+
+    def _record(self) -> dict:
+        record = {
+            "task_id": self.task_id,
+            "plugin_id": genservice.PLUGIN_ID,
+            "status": "succeeded",
+            "requested_images": 1,
+            "generated_images": 1,
+            "image_paths": [],
+            "image_urls": [],
+            "stats": {"provider": "gemini", "model": "gemini-3-pro"},
+        }
+        if self.mode == "failed":
+            record["status"] = "failed"
+            record["generated_images"] = 0
+            record["error"] = "生成失败：上游返回空结果"
+            return record
+        if self.mode == "partial_success":
+            record["status"] = "partial_success"
+            record["image_paths"] = [self.src_image]
+            return record
+        if self.mode == "url_only":
+            record["image_urls"] = [self.image_url]
+            return record
+        record["image_paths"] = [self.src_image]
+        return record
+
+
 class MockContext:
-    def __init__(self):
+    def __init__(
+        self,
+        gen_service=None,
+        gen_installed: bool = True,
+        gen_activated: bool = True,
+    ):
         self.apis = []
         self.sent_messages = []
+        self.gen_installed = gen_installed
+        self.gen_activated = gen_activated
+        self.star_cls = FakeStarCls(gen_service) if gen_service is not None else None
 
     def register_web_api(self, route, handler, methods, desc):
         self.apis.append((route, tuple(methods), desc))
@@ -73,6 +230,22 @@ class MockContext:
 
     def get_all_providers(self):
         return [MockProvider()]
+
+    # ---------- 生图插件注册表（对方插件 astrbot_plugin_gemini_image_generation） ----------
+
+    def get_registered_star(self, name: str):
+        if not self.gen_installed or name != genservice.TARGET_PLUGIN:
+            return None
+        return FakeStarMeta(name, self.star_cls, activated=self.gen_activated)
+
+    def get_all_stars(self):
+        if not self.gen_installed:
+            return []
+        return [
+            FakeStarMeta(
+                genservice.TARGET_PLUGIN, self.star_cls, activated=self.gen_activated
+            )
+        ]
 
 
 class MockEvent:
@@ -155,8 +328,16 @@ def fake_price_data(p92=8.09, ch92=0.10, before_days_ago=1):
     }
 
 
-def _fake_genimage_generate(
-    prompt, endpoints, model=None, size=None, out_dir="/tmp", name="gen.png"
+def _fake_src_png(name: str = "source.png") -> str:
+    """假生图插件产出的源图（供 genservice 复制落盘用）。"""
+    path = os.path.join(TEST_ROOT, "_gensrc", name)
+    Path(path).parent.mkdir(parents=True, exist_ok=True)
+    Path(path).write_bytes(b"\x89PNG\r\n\x1a\n" + b"0" * 2000)
+    return path
+
+
+async def _fake_genservice_generate(
+    service=None, prompt="", *, out_dir="/tmp", name="gen.png", **kw
 ):
     """生图假实现：不联网，直接落一张最小 PNG。"""
     out = Path(out_dir)
@@ -166,7 +347,13 @@ def _fake_genimage_generate(
     return str(path)
 
 
-def make_plugin(name="t", config=None, appkey="test-key-123"):
+def make_plugin(
+    name="t",
+    config=None,
+    appkey="test-key-123",
+    gen_service=None,
+    gen_installed: bool = True,
+):
     sub = os.path.join(TEST_ROOT, name.replace(".", "_"))
     shutil.rmtree(sub, ignore_errors=True)
     plugin_main.DATA_DIR = os.path.join(sub, "data")
@@ -175,7 +362,9 @@ def make_plugin(name="t", config=None, appkey="test-key-123"):
     plugin_main.EVENTS_FILE = os.path.join(sub, "events.json")
     plugin_main.TMP_DIR = os.path.join(sub, "tmp")
     cfg = config if config is not None else base_config(appkey=appkey)
-    ctx = MockContext()
+    if gen_service is None and gen_installed:
+        gen_service = FakeImageService()
+    ctx = MockContext(gen_service=gen_service, gen_installed=gen_installed)
     pl = plugin_main.OilPricePlugin(ctx, cfg)
     return pl, ctx, cfg
 
@@ -1451,99 +1640,6 @@ class TestGenImage(unittest.TestCase):
         self.assertIn("4. 提示区", prompt)  # 每吨摘要归提示区
         self.assertIn("若含「下调」，用绿色加粗放大突出", prompt)
 
-    def test_endpoints_from_provider_config(self):
-        from astrbot_plugin_oil_price.modules import genimage
-
-        eps = genimage.endpoints_from_provider_config(
-            {"key": ["k1", "k2"], "api_base": "https://open.bigmodel.cn/api/paas/v4/"}
-        )
-        self.assertEqual(
-            eps,
-            [
-                ("k1", "https://open.bigmodel.cn/api/paas/v4/images/generations", ""),
-                ("k2", "https://open.bigmodel.cn/api/paas/v4/images/generations", ""),
-            ],
-        )
-        eps2 = genimage.endpoints_from_provider_config(
-            {
-                "key": "solo",
-                "api_base": "https://api.deepseek.com/v1",
-                "model": "gpt-image-2.5",
-            }
-        )
-        self.assertEqual(
-            eps2,
-            [("solo", "https://api.deepseek.com/v1/images/generations", "gpt-image-2.5")],
-        )
-        eps3 = genimage.endpoints_from_provider_config(
-            {
-                "key": "k",
-                "api_base": "https://dashscope.aliyuncs.com/compatible-mode/v1",
-                "model": "qwen-image-3.0",
-            }
-        )
-        self.assertEqual(
-            eps3,
-            [
-                (
-                    "k",
-                    "https://dashscope.aliyuncs.com/api/v1/services/aigc/"
-                    "multimodal-generation/generation",
-                    "qwen-image-3.0",
-                )
-            ],
-        )
-        self.assertEqual(genimage.endpoints_from_provider_config({"key": ["k"]}), [])
-        self.assertEqual(genimage.endpoints_from_provider_config(None), [])
-
-    def test_generate_no_endpoints_raises(self):
-        from astrbot_plugin_oil_price.modules import genimage
-
-        with self.assertRaises(genimage.GenImageError):
-            genimage.generate("p", [])
-
-    def test_generate_per_endpoint_model_and_failover(self):
-        """端点自带模型名优先于全局 gen_model；上一端点失败继续尝试下一端点。
-
-        对应线上事故：全局模型名 gpt-image-2.5 被发给百炼端点导致
-        Model not exist，可用的百炼兜底被废掉（oil_1001 修复）。
-        """
-        import tempfile
-
-        from astrbot_plugin_oil_price.modules import genimage
-
-        calls = []
-
-        def fake_once(prompt, api_key, url, model, size):
-            calls.append((url, model))
-            if len(calls) == 1:
-                raise RuntimeError("HTTP Error 403")
-            return "b64", base64.b64encode(b"\x89PNG" + b"0" * 2000).decode()
-
-        with (
-            tempfile.TemporaryDirectory() as td,
-            mock.patch.object(genimage, "_gen_once", fake_once),
-        ):
-            path = genimage.generate(
-                "p",
-                [
-                    ("k1", "https://x.example/v1/images/generations", "gpt-image-2.5"),
-                    ("k2", "https://dashscope.aliyuncs.com/api/v1/x", ""),
-                ],
-                model="qwen-image-3.0",
-                out_dir=td,
-                name="t.png",
-            )
-            size = os.path.getsize(path)
-        self.assertEqual(
-            calls,
-            [
-                ("https://x.example/v1/images/generations", "gpt-image-2.5"),
-                ("https://dashscope.aliyuncs.com/api/v1/x", "qwen-image-3.0"),
-            ],
-        )
-        self.assertGreater(size, 1024)
-
     def test_oil1005_daily_style_rotation(self):
         """风格按天轮换（oil_1005）：同一天内所有海报同一风格；跨天才换，
         且与前一日不同。"""
@@ -1651,6 +1747,75 @@ class TestGenImage(unittest.TestCase):
             "app_key": "k",
         }
 
+    def test_gen_fields_defaults_and_roundtrip(self):
+        """生图插件参数：模型/供应商默认留空（对方自动路由），超时默认 180。"""
+        from astrbot_plugin_oil_price.config import Prefs
+
+        prefs = Prefs(base_config())
+        self.assertEqual(prefs.gen_model(), "")
+        self.assertEqual(prefs.gen_provider(), "")
+        self.assertEqual(prefs.gen_timeout(), 180)
+        payload = self._valid_push_payload()
+        payload["gen_model"] = "gemini-3-pro"
+        payload["gen_provider"] = "gemini"
+        payload["gen_timeout"] = 300
+        self.assertEqual(prefs.apply_web_update(payload), [])
+        rebuilt = Prefs(prefs.config)
+        self.assertEqual(rebuilt.gen_model(), "gemini-3-pro")
+        self.assertEqual(rebuilt.gen_provider(), "gemini")
+        self.assertEqual(rebuilt.gen_timeout(), 300)
+        web = rebuilt.web_payload()
+        self.assertEqual(web["gen_provider"], "gemini")
+        self.assertEqual(web["gen_timeout"], 300)
+
+    def test_gen_model_legacy_default_migrated(self):
+        """旧默认模型 qwen-image-3.0（自建端点时代的兜底值）按空串=自动路由处理，
+        且只提示一次；用户显式填的其它模型名照常透传。"""
+        from astrbot_plugin_oil_price import config as config_mod
+        from astrbot_plugin_oil_price.config import Prefs
+
+        config_mod._legacy_gen_model_warned = False
+        prefs = Prefs({"api": {"gen_model": "qwen-image-3.0"}})
+        with self.assertLogs(config_mod._log, level="INFO") as cm:
+            self.assertEqual(prefs.gen_model(), "")
+            self.assertEqual(prefs.gen_model(), "")  # 二次读取不再重复提示
+        self.assertEqual(len(cm.records), 1)
+        self.assertIn("qwen-image-3.0", cm.records[0].getMessage())
+        self.assertIn("自动路由", cm.records[0].getMessage())
+        # 用户显式填写的其它模型名原样透传
+        self.assertEqual(
+            Prefs({"api": {"gen_model": "gemini-3-pro"}}).gen_model(), "gemini-3-pro"
+        )
+        # web_payload 走 gen_model()：设置页显示为空，保存后即把旧值清掉
+        self.assertEqual(prefs.web_payload()["gen_model"], "")
+
+    def test_gen_timeout_out_of_range_rejected(self):
+        """超时越界：给出错误提示并拒绝本次提交。"""
+        from astrbot_plugin_oil_price.config import Prefs
+
+        prefs = Prefs(base_config())
+        payload = self._valid_push_payload()
+        payload["gen_timeout"] = 10
+        errors = prefs.apply_web_update(payload)
+        self.assertTrue(any("生图超时" in e for e in errors))
+        payload["gen_timeout"] = 9999
+        errors = prefs.apply_web_update(payload)
+        self.assertTrue(any("生图超时" in e for e in errors))
+        payload["gen_timeout"] = "abc"
+        errors = prefs.apply_web_update(payload)
+        self.assertTrue(any("生图超时" in e for e in errors))
+        # 越界值不落盘
+        self.assertEqual(prefs.config.get("api", {}).get("gen_timeout"), None)
+
+    def test_gen_timeout_reader_clamps_to_default(self):
+        """读取时越界回退默认 180（脏配置不炸）。"""
+        from astrbot_plugin_oil_price.config import Prefs
+
+        self.assertEqual(Prefs({"api": {"gen_timeout": 5}}).gen_timeout(), 180)
+        self.assertEqual(Prefs({"api": {"gen_timeout": 5000}}).gen_timeout(), 180)
+        self.assertEqual(Prefs({"api": {"gen_timeout": "x"}}).gen_timeout(), 180)
+        self.assertEqual(Prefs({"api": {"gen_timeout": 60}}).gen_timeout(), 60)
+
     def test_oil1002_norm_provs_canonical_order(self):
         """多省行序按省份表归一：与输入顺序解耦（缓存共享的前提）。"""
         norm = plugin_main.OilPricePlugin._norm_provs
@@ -1676,6 +1841,212 @@ class TestGenImage(unittest.TestCase):
         self.assertTrue(any(n in notice_line for n in reporting.FLAT_NOTICES))
 
 
+# ======================= 生图服务对接（外部生图插件 API v1） =======================
+
+
+class TestGenService(unittest.IsolatedAsyncioTestCase):
+    """modules/genservice：提交任务 → 等结果 → 落盘的契约与错误处理。"""
+
+    def setUp(self):
+        self.td = tempfile.mkdtemp(prefix="oil_genservice_")
+        self.addCleanup(shutil.rmtree, self.td, ignore_errors=True)
+
+    async def _gen(self, service, prompt="提示词", **kw):
+        kw.setdefault("out_dir", self.td)
+        kw.setdefault("name", "poster.png")
+        return await genservice.generate(service, prompt, **kw)
+
+    # ---------- 服务解析 ----------
+
+    def test_resolve_service_installed_and_activated(self):
+        svc = FakeImageService()
+        ctx = MockContext(gen_service=svc)
+        self.assertIs(genservice.resolve_service(ctx), svc)
+        self.assertEqual(ctx.star_cls.api_versions, [1])  # 只请求协议版本 1
+
+    def test_resolve_service_not_installed(self):
+        ctx = MockContext(gen_service=FakeImageService(), gen_installed=False)
+        self.assertIsNone(genservice.resolve_service(ctx))
+
+    def test_resolve_service_not_activated(self):
+        ctx = MockContext(gen_service=FakeImageService(), gen_activated=False)
+        self.assertIsNone(genservice.resolve_service(ctx))
+
+    def test_resolve_service_fallback_via_get_all_stars(self):
+        """没有 get_registered_star 时按 name 遍历已加载插件兜底。"""
+        svc = FakeImageService()
+        ctx = MockContext(gen_service=svc)
+        ctx.get_registered_star = None  # 触发兜底分支
+        self.assertIs(genservice.resolve_service(ctx), svc)
+
+    def test_resolve_service_without_context(self):
+        self.assertIsNone(genservice.resolve_service(None))
+
+    # ---------- 提交与参数 ----------
+
+    async def test_submit_arguments_and_wait(self):
+        svc = FakeImageService()
+        await self._gen(svc, "画一张海报", provider="gemini", model="gemini-3-pro")
+        self.assertEqual(len(svc.submits), 1)
+        kw = svc.submits[0]
+        self.assertEqual(kw["plugin_id"], "astrbot_plugin_oil_price")
+        self.assertEqual(kw["plugin_name"], "油价插件")
+        self.assertEqual(kw["prompt"], "画一张海报")
+        self.assertEqual(kw["image_count"], 1)
+        self.assertEqual(kw["aspect_ratio"], "3:4")
+        self.assertFalse(kw["use_rate_limit"])
+        self.assertEqual(kw["provider"], "gemini")
+        self.assertEqual(kw["model"], "gemini-3-pro")
+        self.assertIsNone(kw["umo"])
+
+    async def test_submit_optional_fields_empty(self):
+        svc = FakeImageService()
+        await self._gen(svc, "p")
+        kw = svc.submits[0]
+        self.assertIsNone(kw["provider"])
+        self.assertIsNone(kw["model"])
+        self.assertIsNone(kw["umo"])
+
+    # ---------- 成功路径 ----------
+
+    async def test_success_copies_local_image(self):
+        svc = FakeImageService()
+        path = await self._gen(svc)
+        self.assertTrue(os.path.isfile(path))
+        self.assertEqual(os.path.basename(path), "poster.png")
+        self.assertGreaterEqual(os.path.getsize(path), 1024)
+        # 落盘内容与源图一致（真拷贝，不是同一路径）
+        self.assertNotEqual(os.path.abspath(path), os.path.abspath(svc.src_image))
+        with open(path, "rb") as f:
+            self.assertTrue(f.read().startswith(b"\x89PNG"))
+
+    async def test_partial_success_accepted(self):
+        svc = FakeImageService(mode="partial_success")
+        path = await self._gen(svc)
+        self.assertTrue(os.path.isfile(path))
+
+    async def test_no_tmp_file_left_behind(self):
+        svc = FakeImageService()
+        path = await self._gen(svc)
+        self.assertFalse(os.path.exists(path + ".tmp"))
+
+    async def test_source_too_small_rejected(self):
+        small = os.path.join(self.td, "small.png")
+        Path(small).write_bytes(b"\x89PNG" + b"0" * 10)
+        svc = FakeImageService(src_image=small)
+        with self.assertRaises(genservice.GenServiceError) as cm:
+            await self._gen(svc)
+        self.assertIn("过小", str(cm.exception))
+
+    # ---------- URL 兜底 ----------
+
+    async def test_url_fallback_downloads(self):
+        svc = FakeImageService(mode="url_only", image_url="https://cdn.example.com/a.png")
+        payload = b"\x89PNG\r\n\x1a\n" + b"0" * 2000
+        with mock.patch.object(
+            genservice, "guarded_request", return_value=(200, payload)
+        ) as g:
+            path = await self._gen(svc)
+        self.assertTrue(os.path.isfile(path))
+        self.assertEqual(os.path.getsize(path), len(payload))
+        self.assertEqual(g.call_args[0][0], "cdn.example.com")
+        self.assertEqual(g.call_args[0][1], "GET")
+
+    async def test_url_fallback_rejects_non_https(self):
+        svc = FakeImageService(mode="url_only", image_url="http://cdn.example.com/a.png")
+        with self.assertRaises(genservice.GenServiceError) as cm:
+            await self._gen(svc)
+        self.assertIn("https", str(cm.exception))
+
+    async def test_url_fallback_http_error(self):
+        svc = FakeImageService(mode="url_only", image_url="https://cdn.example.com/a.png")
+        with mock.patch.object(genservice, "guarded_request", return_value=(404, b"")):
+            with self.assertRaises(genservice.GenServiceError) as cm:
+                await self._gen(svc)
+        self.assertIn("404", str(cm.exception))
+
+    # ---------- 失败与错误码 ----------
+
+    async def test_failed_task_raises_with_error_detail(self):
+        svc = FakeImageService(mode="failed")
+        with self.assertRaises(genservice.GenServiceError) as cm:
+            await self._gen(svc)
+        self.assertIn("生成失败", str(cm.exception))
+
+    async def test_task_without_image_raises(self):
+        svc = FakeImageService()
+        svc.mode = "ok"
+        svc.src_image = ""  # 记录里既无 paths 也无 urls
+        svc._record = lambda: {
+            "task_id": svc.task_id,
+            "status": "succeeded",
+            "image_paths": [],
+            "image_urls": [],
+        }
+        with self.assertRaises(genservice.GenServiceError):
+            await self._gen(svc)
+
+    async def test_queue_full_fails_without_retry(self):
+        svc = FakeImageService(
+            mode="error", error_code="queue_full", error_message="队列已满"
+        )
+        with self.assertRaises(genservice.GenServiceError) as cm:
+            await self._gen(svc)
+        self.assertIn("queue_full", str(cm.exception))
+        self.assertEqual(len(svc.submits), 1)  # 不重试
+        self.assertEqual(svc.ready_calls, 0)
+
+    async def test_not_ready_waits_then_retries_once(self):
+        svc = FakeImageService(mode="not_ready")
+        path = await self._gen(svc)
+        self.assertTrue(os.path.isfile(path))
+        self.assertEqual(len(svc.submits), 2)  # 重试一次
+        self.assertEqual(svc.ready_calls, 1)
+
+    async def test_service_closed_fails(self):
+        svc = FakeImageService(
+            mode="error", error_code="service_closed", error_message="服务已关闭"
+        )
+        with self.assertRaises(genservice.GenServiceError) as cm:
+            await self._gen(svc)
+        self.assertIn("service_closed", str(cm.exception))
+
+    async def test_permission_error_wrapped(self):
+        class Denied(FakeImageService):
+            async def submit(self, **kwargs):
+                raise PermissionError("无权访问该任务")
+
+        with self.assertRaises(genservice.GenServiceError) as cm:
+            await self._gen(Denied())
+        self.assertIn("无权访问该任务", str(cm.exception))
+
+    async def test_timeout_cancels_task(self):
+        svc = FakeImageService(mode="timeout")
+        with self.assertRaises(genservice.GenServiceError) as cm:
+            await self._gen(svc, timeout=1)
+        self.assertIn("超时", str(cm.exception))
+        self.assertEqual(svc.cancelled, [svc.task_id])  # 超时后尽力取消
+
+    # ---------- 文件名安全 ----------
+
+    async def test_illegal_name_rejected(self):
+        svc = FakeImageService()
+        for bad in ("", "..", "../evil.png", os.path.abspath("x.png")):
+            with self.assertRaises(genservice.GenServiceError):
+                await self._gen(svc, name=bad)
+        self.assertEqual(svc.submits, [])  # 校验在提交之前
+
+    async def test_empty_prompt_rejected(self):
+        svc = FakeImageService()
+        with self.assertRaises(genservice.GenServiceError):
+            await self._gen(svc, "   ")
+        self.assertEqual(svc.submits, [])
+
+    async def test_none_service_rejected(self):
+        with self.assertRaises(genservice.GenServiceError):
+            await self._gen(None)
+
+
 # ======================= 指令 + 推送 + WebAPI（异步） =======================
 
 
@@ -1689,7 +2060,7 @@ class AsyncPluginTest(unittest.IsolatedAsyncioTestCase):
             side_effect=lambda prov, key: fake_price_data(8.05 if prov == "上海" else 8.09),
         )
         self.gen_patcher = mock.patch.object(
-            plugin_main.genimage, "generate", _fake_genimage_generate
+            plugin_main.genservice, "generate", _fake_genservice_generate
         )
         # 调价预测统一打桩：默认无预测（中性文案）；预测内容用例自行覆盖
         self.fc_patcher = mock.patch.object(
@@ -1769,7 +2140,7 @@ class AsyncPluginTest(unittest.IsolatedAsyncioTestCase):
         """单省出图失败：回退完整多行报告（不再是速览挤一行）+ 失败提示。"""
         ev = MockEvent()
         with mock.patch.object(
-            plugin_main.genimage, "generate", side_effect=RuntimeError("生图平台不可用")
+            plugin_main.genservice, "generate", side_effect=RuntimeError("生图平台不可用")
         ):
             out = await run_cmd(self.plugin.today_cmd(ev, "广东"))
         text = out[-1]["text"]
@@ -1783,7 +2154,7 @@ class AsyncPluginTest(unittest.IsolatedAsyncioTestCase):
         """多省出图失败：仍用紧凑速览 + 失败提示。"""
         ev = MockEvent()
         with mock.patch.object(
-            plugin_main.genimage, "generate", side_effect=RuntimeError("生图平台不可用")
+            plugin_main.genservice, "generate", side_effect=RuntimeError("生图平台不可用")
         ):
             out = await run_cmd(self.plugin.today_cmd(ev, ""))
         text = out[-1]["text"]
@@ -1794,7 +2165,7 @@ class AsyncPluginTest(unittest.IsolatedAsyncioTestCase):
     async def test_a06c_push_report_fail_single_prov_full_text(self):
         """单省推送出图失败：回退完整报告而非速览（oil_1001 修复）。"""
         with mock.patch.object(
-            plugin_main.genimage, "generate", side_effect=RuntimeError("403")
+            plugin_main.genservice, "generate", side_effect=RuntimeError("403")
         ):
             await self.plugin._push_report(
                 [("江苏", fake_price_data(8.09))], self.plugin.prefs.push_rows()
@@ -1811,16 +2182,20 @@ class AsyncPluginTest(unittest.IsolatedAsyncioTestCase):
     def _capturing_gen(seen: dict):
         """包一层记录提示词的假生图，便于断言海报文案。"""
 
-        def capture(prompt, endpoints, model=None, size=None, out_dir="/tmp", name="g.png"):
+        async def capture(service=None, prompt="", *, out_dir="/tmp", name="g.png", **kw):
             seen["prompt"] = prompt
-            return _fake_genimage_generate(prompt, endpoints, model, size, out_dir, name)
+            return await _fake_genservice_generate(
+                service, prompt, out_dir=out_dir, name=name
+            )
 
         return capture
 
     async def test_oil1007_today_poster_neutral(self):
         """/今日油价 海报文案走中性播报（oil_1007）：提示词不含警报标题与 ⚡。"""
         seen = {}
-        with mock.patch.object(plugin_main.genimage, "generate", self._capturing_gen(seen)):
+        with mock.patch.object(
+            plugin_main.genservice, "generate", self._capturing_gen(seen)
+        ):
             out = await run_cmd(self.plugin.today_cmd(MockEvent(), "广东"))
         self.assertEqual(out[-1]["type"], "chain")
         prompt = seen["prompt"]
@@ -1832,7 +2207,7 @@ class AsyncPluginTest(unittest.IsolatedAsyncioTestCase):
     async def test_oil1007_today_fallback_neutral(self):
         """查询出图失败回退文字同样中性：不带警报标题与 ⚡ 提示。"""
         with mock.patch.object(
-            plugin_main.genimage, "generate", side_effect=RuntimeError("x")
+            plugin_main.genservice, "generate", side_effect=RuntimeError("x")
         ):
             out = await run_cmd(self.plugin.today_cmd(MockEvent(), "广东"))
         text = out[-1]["text"]
@@ -1843,7 +2218,9 @@ class AsyncPluginTest(unittest.IsolatedAsyncioTestCase):
     async def test_oil1007_push_keeps_alarm(self):
         """同样涨跌数据走推送路径：仍带「油价上涨提醒」警报标题与 ⚡ 提示。"""
         seen = {}
-        with mock.patch.object(plugin_main.genimage, "generate", self._capturing_gen(seen)):
+        with mock.patch.object(
+            plugin_main.genservice, "generate", self._capturing_gen(seen)
+        ):
             await self.plugin._push_report(
                 [("广东", fake_price_data())], self.plugin.prefs.push_rows()
             )
@@ -1855,16 +2232,20 @@ class AsyncPluginTest(unittest.IsolatedAsyncioTestCase):
     def _counting_gen(self, calls: list):
         """包一层计数假的生图实现，返回可 patch 的函数。"""
 
-        def fake(prompt, endpoints, model=None, size=None, out_dir=None, name="g.png"):
+        async def fake(service=None, prompt="", *, out_dir=None, name="g.png", **kw):
             calls.append(name)
-            return _fake_genimage_generate(prompt, endpoints, model, size, out_dir, name)
+            return await _fake_genservice_generate(
+                service, prompt, out_dir=out_dir, name=name
+            )
 
         return fake
 
     async def test_oil1002_hit_skips_gen_and_wait(self):
         """同日同省两次查询：只真实生图 1 次；第二次无等待语、直接发图。"""
         calls = []
-        with mock.patch.object(plugin_main.genimage, "generate", self._counting_gen(calls)):
+        with mock.patch.object(
+            plugin_main.genservice, "generate", self._counting_gen(calls)
+        ):
             out1 = await run_cmd(self.plugin.today_cmd(MockEvent(), "广东"))
             out2 = await run_cmd(self.plugin.today_cmd(MockEvent(), "广东"))
         self.assertEqual(len(calls), 1)
@@ -1877,7 +2258,9 @@ class AsyncPluginTest(unittest.IsolatedAsyncioTestCase):
         """oil_1007 起推送（警报）与查询（中性）文案分型：涨跌日不再共用海报，
         各自真实生图一次；同 kind 重复才命中各自缓存。"""
         calls = []
-        with mock.patch.object(plugin_main.genimage, "generate", self._counting_gen(calls)):
+        with mock.patch.object(
+            plugin_main.genservice, "generate", self._counting_gen(calls)
+        ):
             await self.plugin._push_report(
                 [("江苏", fake_price_data(8.09))], self.plugin.prefs.push_rows()
             )
@@ -1889,7 +2272,9 @@ class AsyncPluginTest(unittest.IsolatedAsyncioTestCase):
     async def test_oil1002_multi_order_normalized_shared(self):
         """`广东 江苏` 与 `江苏 广东` 归一为同一文本：命中同一张缓存图。"""
         calls = []
-        with mock.patch.object(plugin_main.genimage, "generate", self._counting_gen(calls)):
+        with mock.patch.object(
+            plugin_main.genservice, "generate", self._counting_gen(calls)
+        ):
             out1 = await run_cmd(
                 self.plugin.today_cmd(MockEvent(message_str="今日油价 广东 江苏"), "")
             )
@@ -1907,7 +2292,9 @@ class AsyncPluginTest(unittest.IsolatedAsyncioTestCase):
     async def test_oil1002_fuels_change_invalidates(self):
         """改默认油号后文本变化：哈希不一致 → 重生成。"""
         calls = []
-        with mock.patch.object(plugin_main.genimage, "generate", self._counting_gen(calls)):
+        with mock.patch.object(
+            plugin_main.genservice, "generate", self._counting_gen(calls)
+        ):
             await run_cmd(self.plugin.today_cmd(MockEvent(), "广东"))
             self.cfg["basic"]["default_fuels"] = ["92"]
             await run_cmd(self.plugin.today_cmd(MockEvent(), "广东"))
@@ -1917,7 +2304,9 @@ class AsyncPluginTest(unittest.IsolatedAsyncioTestCase):
         """gen_cache 关闭：每次真实生图、保留等待语（行为同 v1.1.1）。"""
         self.cfg["api"]["gen_cache"] = False
         calls = []
-        with mock.patch.object(plugin_main.genimage, "generate", self._counting_gen(calls)):
+        with mock.patch.object(
+            plugin_main.genservice, "generate", self._counting_gen(calls)
+        ):
             out1 = await run_cmd(self.plugin.today_cmd(MockEvent(), "广东"))
             out2 = await run_cmd(self.plugin.today_cmd(MockEvent(), "广东"))
         self.assertEqual(len(calls), 2)
@@ -1933,7 +2322,9 @@ class AsyncPluginTest(unittest.IsolatedAsyncioTestCase):
             f"ai_广东_{self.plugin.store.today()}_{h[:8]}.png"
         )
         path.write_bytes(b"\x89PNG\r\n\x1a\n" + b"0" * 2048)
-        with mock.patch.object(plugin_main.genimage, "generate", self._counting_gen(calls)):
+        with mock.patch.object(
+            plugin_main.genservice, "generate", self._counting_gen(calls)
+        ):
             await run_cmd(self.plugin.today_cmd(MockEvent(), "广东"))
         self.assertEqual(len(calls), 1)
         self.assertTrue(Path(f"{path}.meta.json").is_file())
@@ -1993,15 +2384,17 @@ class AsyncPluginTest(unittest.IsolatedAsyncioTestCase):
         self.cfg["basic"]["change_remind_days"] = 1
         prompts = []
 
-        def fake(prompt, endpoints, model=None, size=None, out_dir=None, name="g.png"):
+        async def fake(service=None, prompt="", *, out_dir=None, name="g.png", **kw):
             prompts.append(prompt)
-            return _fake_genimage_generate(prompt, endpoints, model, size, out_dir, name)
+            return await _fake_genservice_generate(
+                service, prompt, out_dir=out_dir, name=name
+            )
 
         with (
             mock.patch.object(
                 plugin_main.datasource, "fetch_province", side_effect=fetch_with_window(2)
             ),
-            mock.patch.object(plugin_main.genimage, "generate", fake),
+            mock.patch.object(plugin_main.genservice, "generate", fake),
         ):
             rows = await self.plugin._collect_today(["江苏", "上海"])
             await self.plugin._advance_remind(rows, self.plugin.prefs.push_rows())
@@ -2168,7 +2561,7 @@ class AsyncPluginTest(unittest.IsolatedAsyncioTestCase):
         with (
             mock.patch.object(plugin_main.forecast, "get_today_forecast", return_value=fc),
             mock.patch.object(
-                plugin_main.genimage, "generate", side_effect=RuntimeError("出图失败")
+                plugin_main.genservice, "generate", side_effect=RuntimeError("出图失败")
             ),
         ):
             await self.plugin._official_announce_push(
@@ -2304,7 +2697,7 @@ class AsyncPluginTest(unittest.IsolatedAsyncioTestCase):
     async def test_b03_push_render_fail_falls_back_to_text(self):
         self.cfg["basic"]["provinces"] = ["江苏"]
         with mock.patch.object(
-            plugin_main.genimage, "generate", side_effect=RuntimeError("boom")
+            plugin_main.genservice, "generate", side_effect=RuntimeError("boom")
         ):
             await self.plugin._daily_push()
         self.assertEqual(len(self.ctx.sent_messages), 1)
@@ -2375,6 +2768,137 @@ class AsyncPluginTest(unittest.IsolatedAsyncioTestCase):
         parts = self.ctx.sent_messages[0][1].chain
         self.assertTrue(any(type(p).__name__.endswith("Plain") for p in parts))
         self.assertFalse(any(type(p).__name__.endswith("Image") for p in parts))
+
+    # ---------- 海报编排（_publish：出图与发送解耦） ----------
+
+    def _plan(
+        self,
+        plugin,
+        *,
+        text="播报正文",
+        text_first=True,
+        img_rows=None,
+        text_rows=None,
+        base_name="ai_江苏",
+    ):
+        return plugin_main.PosterPlan(
+            text=text,
+            base_name=base_name,
+            date=plugin.store.today(),
+            provs=["江苏"],
+            img_rows=img_rows if img_rows is not None else plugin.prefs.push_rows(),
+            text_rows=text_rows if text_rows is not None else [],
+            text_first=text_first,
+            fallback_text="回退正文",
+        )
+
+    async def test_publish_single_province_text_then_image(self):
+        """单省形态：先文字后图片，两条消息、顺序固定。"""
+        plan = self._plan(self.plugin)
+        with mock.patch.object(
+            plugin_main.genservice, "generate", _fake_genservice_generate
+        ):
+            await self.plugin._publish(plan)
+        self.assertEqual(len(self.ctx.sent_messages), 2)
+        first = self.ctx.sent_messages[0][1].chain
+        second = self.ctx.sent_messages[1][1].chain
+        self.assertTrue(any(type(p).__name__.endswith("Plain") for p in first))
+        self.assertFalse(any(type(p).__name__.endswith("Image") for p in first))
+        self.assertTrue(any(type(p).__name__.endswith("Image") for p in second))
+
+    async def test_publish_multi_image_then_text_only_rows(self):
+        """多省形态：先图片；仅文字行再补一条文字（图片行保持仅图片）。"""
+        self.cfg["basic"]["push_group_targets"] = [
+            {"id": "10001", "frequency": "", "time": "", "limit": None},
+            {
+                "id": "https://open.feishu.cn/open-apis/bot/v2/hook/abc",
+                "frequency": "",
+                "time": "",
+                "limit": None,
+            },
+        ]
+        rows = self.plugin.prefs.push_rows()
+        img_rows = [r for r in rows if self.plugin._row_image_capable(r)]
+        text_rows = [r for r in rows if not self.plugin._row_image_capable(r)]
+        plan = self._plan(
+            self.plugin,
+            text="多省速览正文",
+            text_first=False,
+            img_rows=img_rows,
+            text_rows=text_rows,
+            base_name="ai_multi",
+        )
+        hook_texts = []
+        with (
+            mock.patch.object(
+                plugin_main.genservice, "generate", _fake_genservice_generate
+            ),
+            mock.patch.object(
+                feishu,
+                "send_webhook",
+                side_effect=lambda t, text: hook_texts.append(text),
+            ),
+        ):
+            await self.plugin._publish(plan)
+        # umo 行：仅图片 1 条
+        self.assertEqual(len(self.ctx.sent_messages), 1)
+        parts = self.ctx.sent_messages[0][1].chain
+        self.assertTrue(any(type(p).__name__.endswith("Image") for p in parts))
+        self.assertFalse(any(type(p).__name__.endswith("Plain") for p in parts))
+        # webhook 行：1 条文字
+        self.assertEqual(len(hook_texts), 1)
+        self.assertIn("多省速览正文", hook_texts[0])
+
+    async def test_publish_gen_failure_sends_single_fallback(self):
+        """出图失败：只发一条回退文字（含失败提示），不重复发第二遍。"""
+        plan = self._plan(self.plugin)
+        with mock.patch.object(
+            plugin_main.genservice,
+            "generate",
+            side_effect=RuntimeError("生图平台不可用"),
+        ):
+            await self.plugin._publish(plan)
+        self.assertEqual(len(self.ctx.sent_messages), 1)
+        text = self.ctx.sent_messages[0][1].chain[0].text
+        self.assertIn("回退正文", text)
+        self.assertIn("海报生成失败", text)
+
+    async def test_publish_send_failure_no_extra_text(self):
+        """发送阶段异常：只记日志，不再补发回退文字（避免同一内容发两次）。"""
+        plan = self._plan(self.plugin)
+        with (
+            mock.patch.object(
+                plugin_main.genservice, "generate", _fake_genservice_generate
+            ),
+            mock.patch.object(
+                plugin_main.OilPricePlugin,
+                "_push_image",
+                side_effect=RuntimeError("适配器掉线"),
+            ),
+        ):
+            await self.plugin._publish(plan)
+        # 文字已发 1 条；发图失败不再补发回退文字
+        self.assertEqual(len(self.ctx.sent_messages), 1)
+        text = self.ctx.sent_messages[0][1].chain[0].text
+        self.assertIn("播报正文", text)
+        self.assertNotIn("海报生成失败", text)
+
+    async def test_publish_without_gen_plugin_text_only(self):
+        """生图插件未安装：只发文字，不断播。"""
+        pl, ctx, _cfg = make_plugin(name="pub_nogen", gen_installed=False)
+        plan = self._plan(pl)
+        await pl._publish(plan)
+        self.assertEqual(len(ctx.sent_messages), 1)
+        parts = ctx.sent_messages[0][1].chain
+        self.assertTrue(any(type(p).__name__.endswith("Plain") for p in parts))
+        self.assertFalse(any(type(p).__name__.endswith("Image") for p in parts))
+
+    async def test_today_cmd_without_gen_plugin_hint(self):
+        """未安装生图插件：/今日油价 回退文字并提示插件缺失。"""
+        pl, _ctx, _cfg = make_plugin(name="today_nogen", gen_installed=False)
+        out = await run_cmd(pl.today_cmd(MockEvent(), "广东"))
+        self.assertIn("未检测到生图插件", out[-1]["text"])
+        self.assertIn("广东油价", out[-1]["text"])
 
     async def test_b11_off_mode_landing_day_semantics(self):
         """oil_1011：off 行落地日（生效日当日）补发最新油价；非落地日无事发生。"""
@@ -2510,7 +3034,7 @@ class AsyncPluginTest(unittest.IsolatedAsyncioTestCase):
                             side_effect=fetch_with_window(window),
                         ),
                         mock.patch.object(
-                            plugin_main.genimage, "generate", _fake_genimage_generate
+                            plugin_main.genservice, "generate", _fake_genservice_generate
                         ),
                     ):
                         await pl._push_round(pl.prefs.push_rows(), datetime.now())
@@ -2574,17 +3098,17 @@ class AsyncPluginTest(unittest.IsolatedAsyncioTestCase):
             self.plugin.store.record_query("default:GroupMessage:20002", "u2", ["四川"])
         gen_calls = []
 
-        def fake_gen(
-            prompt, endpoints, model=None, size=None, out_dir="/tmp", name="g.png"
-        ):
+        async def fake_gen(service=None, prompt="", *, out_dir="/tmp", name="g.png", **kw):
             gen_calls.append(name)
-            return _fake_genimage_generate(prompt, endpoints, model, size, out_dir, name)
+            return await _fake_genservice_generate(
+                service, prompt, out_dir=out_dir, name=name
+            )
 
         with (
             mock.patch.object(
                 plugin_main.datasource, "fetch_province", side_effect=fetch_with_window(9)
             ),
-            mock.patch.object(plugin_main.genimage, "generate", fake_gen),
+            mock.patch.object(plugin_main.genservice, "generate", fake_gen),
         ):
             await self.plugin._push_round(self.plugin.prefs.push_rows(), datetime.now())
         self.assertEqual(len(gen_calls), 2)  # 两个省份集各生成一次
@@ -2607,17 +3131,17 @@ class AsyncPluginTest(unittest.IsolatedAsyncioTestCase):
             self.plugin.store.record_query("default:GroupMessage:20002", "u2", ["广东"])
         gen_calls = []
 
-        def fake_gen(
-            prompt, endpoints, model=None, size=None, out_dir="/tmp", name="g.png"
-        ):
+        async def fake_gen(service=None, prompt="", *, out_dir="/tmp", name="g.png", **kw):
             gen_calls.append(name)
-            return _fake_genimage_generate(prompt, endpoints, model, size, out_dir, name)
+            return await _fake_genservice_generate(
+                service, prompt, out_dir=out_dir, name=name
+            )
 
         with (
             mock.patch.object(
                 plugin_main.datasource, "fetch_province", side_effect=fetch_with_window(9)
             ),
-            mock.patch.object(plugin_main.genimage, "generate", fake_gen),
+            mock.patch.object(plugin_main.genservice, "generate", fake_gen),
         ):
             await self.plugin._push_round(self.plugin.prefs.push_rows(), datetime.now())
         self.assertEqual(len(gen_calls), 1)
@@ -2945,8 +3469,8 @@ class AsyncPluginTest(unittest.IsolatedAsyncioTestCase):
         with (
             mock.patch.object(
                 plugin_main.OilPricePlugin,
-                "_gen_endpoints",
-                return_value=[MockProvider()],
+                "_gen_service",
+                return_value=FakeImageService(),
             ),
             mock.patch.object(
                 feishu,
