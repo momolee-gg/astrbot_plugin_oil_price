@@ -21,12 +21,8 @@ from .modules.constants import (
 _ROW_WEEKLY_RE = re.compile(r"^weekly:([0-6])$")
 _ROW_TIME_RE = re.compile(r"^([01]?\d|2[0-3]):([0-5]\d)$")
 
-# 旧版生图默认值（自建生图端点时代的兜底模型名）：升级后按空串=自动路由处理
-LEGACY_GEN_MODEL = "qwen-image-3.0"
-
 _log = logging.getLogger(__name__)
 _on_change_warned = False
-_legacy_gen_model_warned = False
 
 
 class Prefs:
@@ -45,6 +41,18 @@ class Prefs:
     def _section(self, section: str) -> dict:
         return self.config.setdefault(section, {})
 
+    def _gen_opt(self, key: str, default=None):
+        """生图行为配置读取：优先 basic 段（新位置），回退 api 段（旧位置）。
+
+        图片消息开关/当日缓存/等待超时原先放在「接口配置」段，本次挪到 basic；
+        服务器上已保存的旧配置仍在 api 段，需继续生效，故保留回退读取。
+        """
+        for section in ("basic", "api"):
+            v = self._get(section, key, None)
+            if v is not None:
+                return v
+        return default
+
     # ---------- 读取 ----------
 
     def app_key(self) -> str:
@@ -53,44 +61,21 @@ class Prefs:
     def app_key_ready(self) -> bool:
         return bool(self.app_key())
 
-    def gen_model(self) -> str:
-        """生图插件的模型覆盖（留空=由生图插件按自己的优先级路由）。
-
-        旧版本的默认值为 qwen-image-3.0（自建生图端点时代的兜底模型名），
-        升级后按空串处理=交给生图插件自动路由——否则旧模型名会被发给对方，
-        导致每次生图都失败并回退文字。其余（用户显式填写的）模型名照常透传。
-        """
-        global _legacy_gen_model_warned
-        v = str(self._get("api", "gen_model", "") or "").strip()
-        if v == LEGACY_GEN_MODEL:
-            if not _legacy_gen_model_warned:
-                _legacy_gen_model_warned = True
-                _log.info(
-                    f"[油价插件] 检测到旧默认生图模型 {LEGACY_GEN_MODEL}，"
-                    "已按自动路由处理；如需指定请到设置页填写"
-                )
-            return ""
-        return v
-
-    def gen_provider(self) -> str:
-        """生图插件的供应商覆盖（留空=由生图插件按自己的优先级路由）。"""
-        return str(self._get("api", "gen_provider", "") or "").strip()
-
     def gen_timeout(self) -> int:
         """等待生图任务完成的超时秒数（30~600，越界回退默认）。"""
         try:
-            v = int(self._get("api", "gen_timeout", 180))
+            v = int(self._gen_opt("gen_timeout", 180))
         except (TypeError, ValueError):
             return 180
         return v if 30 <= v <= 600 else 180
 
     def gen_enable(self) -> bool:
         """图片消息开关：开且生图插件可用才发图片，否则只发文字。"""
-        return bool(self._get("api", "gen_enable", True))
+        return bool(self._gen_opt("gen_enable", True))
 
     def gen_cache(self) -> bool:
         """当日生图缓存（oil_1002）：同文本海报当天只生成一次，重复请求直接复用。"""
-        return bool(self._get("api", "gen_cache", True))
+        return bool(self._gen_opt("gen_cache", True))
 
     def push_frequency(self) -> str:
         """推送频率：daily=每日 / weekly=每周 / off=关闭常规推送（调价提醒独立生效）。
@@ -314,8 +299,6 @@ class Prefs:
             "monthly_push": self.monthly_push_enabled(),
             "gen_enable": self.gen_enable(),
             "gen_cache": self.gen_cache(),
-            "gen_model": self.gen_model(),
-            "gen_provider": self.gen_provider(),
             "gen_timeout": self.gen_timeout(),
             "push_group_targets": self._stored_push_rows("push_group_targets"),
             "push_private_targets": self._stored_push_rows("push_private_targets"),
@@ -391,7 +374,7 @@ class Prefs:
             else str(auto_prov).lower() in ("1", "true", "on")
         )
 
-        # 图片消息开关与生图插件参数（模型/供应商留空=由生图插件自己路由）
+        # 图片消息开关与生图行为参数（供应商与模型一律由生图插件自行路由）
         gen_enable = payload.get("gen_enable", True)
         gen_enable = (
             bool(gen_enable)
@@ -404,8 +387,6 @@ class Prefs:
             if isinstance(gen_cache, bool)
             else str(gen_cache).lower() in ("1", "true", "on")
         )
-        gen_model = str(payload.get("gen_model", "") or "").strip()
-        gen_provider = str(payload.get("gen_provider", "") or "").strip()
         # 生图超时：缺省/空=沿用当前值；非法值给出错误提示并拒绝本次提交
         gen_timeout = None
         gen_timeout_raw = payload.get("gen_timeout", None)
@@ -515,14 +496,13 @@ class Prefs:
         # 通用推送目标行（oil_1010：平台由目标串格式识别，调度行内可覆盖）
         basic["push_group_targets"] = group_rows
         basic["push_private_targets"] = priv_rows
+        # 生图行为参数归入 basic 段（原先放在 api 段；旧值保留不动，靠读取回退生效）
+        basic["gen_enable"] = gen_enable
+        basic["gen_cache"] = gen_cache
+        if gen_timeout is not None:
+            basic["gen_timeout"] = gen_timeout
         api = self._section("api")
         api["app_key"] = app_key
-        api["gen_enable"] = gen_enable
-        api["gen_cache"] = gen_cache
-        api["gen_model"] = gen_model
-        api["gen_provider"] = gen_provider
-        if gen_timeout is not None:
-            api["gen_timeout"] = gen_timeout
         return []
 
     def save(self) -> None:

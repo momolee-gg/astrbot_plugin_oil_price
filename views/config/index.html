@@ -325,6 +325,17 @@
     </div>
 
     <div class="field">
+      <div class="label">⏳ 生图等待超时（秒）</div>
+      <div class="hint">等待生图任务完成的秒数上限（30~600）；超时按生成失败处理并回退文字版</div>
+      <input type="number" id="gen_timeout" min="30" max="600" step="10" placeholder="180">
+    </div>
+
+    <div class="field">
+      <div class="label">🧩 生图插件依赖</div>
+      <div class="hint">图片消息依赖生图插件 astrbot_plugin_gemini_image_generation（需在 AstrBot 插件页安装并启用）；未安装或未启用时自动回退纯文字。供应商与模型由该插件自行路由，本插件不再提供覆盖项</div>
+    </div>
+
+    <div class="field">
       <div class="label">📅 每月推送油价走势图</div>
       <div class="hint">每月 1 日按推送时间向推送目标发送上一月的每日油价折线图</div>
       <label class="switch">
@@ -398,29 +409,6 @@
       </div>
       <div class="hint">万维 ShowAPI 的 appKey，在官方控制台获取后填入。未填写时插件功能不启用</div>
       <input type="text" id="appkey" autocomplete="off" spellcheck="false" placeholder="请输入 appKey">
-    </div>
-
-    <div class="field">
-      <div class="label">🎨 生图模型覆盖（留空=自动）</div>
-      <div class="hint">交给生图插件 astrbot_plugin_gemini_image_generation 的模型名；留空表示由该插件按自己的优先级自动路由</div>
-      <input type="text" id="gen_model" autocomplete="off" spellcheck="false" placeholder="留空=自动路由">
-    </div>
-
-    <div class="field">
-      <div class="label">🧩 生图供应商覆盖（留空=自动）</div>
-      <div class="hint">指定生图插件使用哪个供应商；留空表示由该插件按自己的优先级自动路由</div>
-      <input type="text" id="gen_provider" autocomplete="off" spellcheck="false" placeholder="留空=自动路由">
-    </div>
-
-    <div class="field">
-      <div class="label">⏳ 生图等待超时（秒）</div>
-      <div class="hint">等待生图任务完成的秒数上限（30~600）；超时按生成失败处理并回退文字版</div>
-      <input type="number" id="gen_timeout" min="30" max="600" step="10" placeholder="180">
-    </div>
-
-    <div class="field">
-      <div class="label">🧩 生图插件依赖</div>
-      <div class="hint">图片消息依赖生图插件 astrbot_plugin_gemini_image_generation（需在 AstrBot 插件页安装并启用）；未安装或未启用时自动回退纯文字</div>
     </div>
 
     <div class="field">
@@ -841,8 +829,6 @@
     $("auto_provinces").checked = cfg.auto_provinces === true;
     $("gen_enable").checked = cfg.gen_enable !== false;
     $("gen_cache").checked = cfg.gen_cache !== false;
-    $("gen_model").value = cfg.gen_model || "";
-    $("gen_provider").value = cfg.gen_provider || "";
     $("gen_timeout").value = String(cfg.gen_timeout == null ? 180 : cfg.gen_timeout);
     syncFrequencyUI();
     $("monthly_push").checked = cfg.monthly_push !== false;
@@ -876,8 +862,6 @@
       monthly_push: $("monthly_push").checked,
       gen_enable: $("gen_enable").checked,
       gen_cache: $("gen_cache").checked,
-      gen_model: $("gen_model").value.trim(),
-      gen_provider: $("gen_provider").value.trim(),
       gen_timeout: parseInt($("gen_timeout").value || "180", 10),
       push_group_targets: collectPushRows("groupRows"),
       push_private_targets: collectPushRows("privRows"),

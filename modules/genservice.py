@@ -105,12 +105,14 @@ def _wrap_error(exc) -> GenServiceError:
     return GenServiceError(f"{prefix}: {exc}")
 
 
-async def _submit(service, prompt: str, *, provider, model, umo) -> str:
+async def _submit(service, prompt: str, *, umo) -> str:
     """提交生图任务，返回 task_id。
 
     对方服务尚未就绪（not_ready）时，等其就绪后**重试一次**；其余错误码
     （queue_full / rate_limited / not_configured / service_closed 等）直接失败，
     不做无限重试。
+
+    供应商与模型由生图插件自行路由，本插件不传覆盖项。
     """
     kwargs = {
         "plugin_id": PLUGIN_ID,
@@ -119,8 +121,6 @@ async def _submit(service, prompt: str, *, provider, model, umo) -> str:
         "image_count": 1,
         "aspect_ratio": ASPECT_RATIO,
         "use_rate_limit": False,
-        "provider": provider or None,
-        "model": model or None,
         "umo": umo or None,
     }
     try:
@@ -263,14 +263,14 @@ async def generate(
     out_dir: str,
     name: str,
     timeout: float = 180,
-    provider: str = None,
-    model: str = None,
     umo: str = None,
 ) -> str:
     """提交一次生图任务并等结果，返回落盘后的本地 PNG 路径；失败抛 GenServiceError。
 
     成功判定：任务状态为 succeeded / partial_success 且确实取到图；
     其余状态（failed / interrupted / 队列中即超时）一律视为失败。
+
+    供应商与模型由生图插件自行路由，本插件不覆盖、不传这两个参数。
     """
     if service is None:
         raise GenServiceError("未检测到生图插件（astrbot_plugin_gemini_image_generation）")
@@ -280,7 +280,7 @@ async def generate(
         raise GenServiceError("提示词为空，无法生成图片")
 
     started = time.time()
-    task_id = await _submit(service, body, provider=provider, model=model, umo=umo)
+    task_id = await _submit(service, body, umo=umo)
     try:
         record = await service.wait_task(task_id, plugin_id=PLUGIN_ID, timeout=timeout)
     except TimeoutError as e:

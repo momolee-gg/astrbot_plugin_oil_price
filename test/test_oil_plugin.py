@@ -1748,46 +1748,105 @@ class TestGenImage(unittest.TestCase):
         }
 
     def test_gen_fields_defaults_and_roundtrip(self):
-        """生图插件参数：模型/供应商默认留空（对方自动路由），超时默认 180。"""
+        """生图行为参数：开关/缓存默认开、超时默认 180；保存后写入 basic 段。"""
         from astrbot_plugin_oil_price.config import Prefs
 
         prefs = Prefs(base_config())
-        self.assertEqual(prefs.gen_model(), "")
-        self.assertEqual(prefs.gen_provider(), "")
+        self.assertTrue(prefs.gen_enable())
+        self.assertTrue(prefs.gen_cache())
         self.assertEqual(prefs.gen_timeout(), 180)
         payload = self._valid_push_payload()
-        payload["gen_model"] = "gemini-3-pro"
-        payload["gen_provider"] = "gemini"
+        payload["gen_enable"] = False
+        payload["gen_cache"] = False
         payload["gen_timeout"] = 300
         self.assertEqual(prefs.apply_web_update(payload), [])
         rebuilt = Prefs(prefs.config)
-        self.assertEqual(rebuilt.gen_model(), "gemini-3-pro")
-        self.assertEqual(rebuilt.gen_provider(), "gemini")
+        self.assertFalse(rebuilt.gen_enable())
+        self.assertFalse(rebuilt.gen_cache())
         self.assertEqual(rebuilt.gen_timeout(), 300)
         web = rebuilt.web_payload()
-        self.assertEqual(web["gen_provider"], "gemini")
+        self.assertFalse(web["gen_enable"])
+        self.assertFalse(web["gen_cache"])
         self.assertEqual(web["gen_timeout"], 300)
+        # 三个生图参数落到 basic 段（不再是接口配置段）
+        basic = prefs.config.get("basic", {})
+        self.assertFalse(basic.get("gen_enable"))
+        self.assertFalse(basic.get("gen_cache"))
+        self.assertEqual(basic.get("gen_timeout"), 300)
+        # 页面不再有模型/供应商覆盖项
+        self.assertNotIn("gen_model", web)
+        self.assertNotIn("gen_provider", web)
 
-    def test_gen_model_legacy_default_migrated(self):
-        """旧默认模型 qwen-image-3.0（自建端点时代的兜底值）按空串=自动路由处理，
-        且只提示一次；用户显式填的其它模型名照常透传。"""
-        from astrbot_plugin_oil_price import config as config_mod
+    def test_gen_fields_read_basic_first_fallback_api(self):
+        """生图参数优先读 basic 段；旧配置仍在 api 段时按旧值继续生效。"""
         from astrbot_plugin_oil_price.config import Prefs
 
-        config_mod._legacy_gen_model_warned = False
-        prefs = Prefs({"api": {"gen_model": "qwen-image-3.0"}})
-        with self.assertLogs(config_mod._log, level="INFO") as cm:
-            self.assertEqual(prefs.gen_model(), "")
-            self.assertEqual(prefs.gen_model(), "")  # 二次读取不再重复提示
-        self.assertEqual(len(cm.records), 1)
-        self.assertIn("qwen-image-3.0", cm.records[0].getMessage())
-        self.assertIn("自动路由", cm.records[0].getMessage())
-        # 用户显式填写的其它模型名原样透传
-        self.assertEqual(
-            Prefs({"api": {"gen_model": "gemini-3-pro"}}).gen_model(), "gemini-3-pro"
+        # 旧配置（api 段）继续生效
+        old = Prefs(
+            {
+                "api": {"gen_enable": False, "gen_cache": False, "gen_timeout": 90},
+                "basic": {},
+            }
         )
-        # web_payload 走 gen_model()：设置页显示为空，保存后即把旧值清掉
-        self.assertEqual(prefs.web_payload()["gen_model"], "")
+        self.assertFalse(old.gen_enable())
+        self.assertFalse(old.gen_cache())
+        self.assertEqual(old.gen_timeout(), 90)
+        # basic 段优先于 api 段
+        new = Prefs(
+            {
+                "api": {"gen_enable": False, "gen_cache": False, "gen_timeout": 90},
+                "basic": {"gen_enable": True, "gen_cache": True, "gen_timeout": 240},
+            }
+        )
+        self.assertTrue(new.gen_enable())
+        self.assertTrue(new.gen_cache())
+        self.assertEqual(new.gen_timeout(), 240)
+        # 两段都没有 → 默认值
+        empty = Prefs({"basic": {}, "api": {}})
+        self.assertTrue(empty.gen_enable())
+        self.assertTrue(empty.gen_cache())
+        self.assertEqual(empty.gen_timeout(), 180)
+
+    def test_gen_fields_save_keeps_old_api_keys(self):
+        """保存只写 basic 段，api 段里已有的旧键不删（不破坏用户数据）。"""
+        from astrbot_plugin_oil_price.config import Prefs
+
+        prefs = Prefs(
+            {"api": {"gen_enable": False, "gen_cache": False, "gen_timeout": 120}}
+        )
+        payload = self._valid_push_payload()
+        payload["gen_enable"] = True
+        payload["gen_cache"] = True
+        payload["gen_timeout"] = 300
+        self.assertEqual(prefs.apply_web_update(payload), [])
+        self.assertTrue(prefs.config["basic"]["gen_enable"])
+        self.assertTrue(prefs.config["basic"]["gen_cache"])
+        self.assertEqual(prefs.config["basic"]["gen_timeout"], 300)
+        # api 段旧值原样保留
+        self.assertFalse(prefs.config["api"]["gen_enable"])
+        self.assertFalse(prefs.config["api"]["gen_cache"])
+        self.assertEqual(prefs.config["api"]["gen_timeout"], 120)
+        # basic 段优先，旧值不生效
+        self.assertTrue(prefs.gen_enable())
+        self.assertTrue(prefs.gen_cache())
+        self.assertEqual(prefs.gen_timeout(), 300)
+
+    def test_gen_model_provider_overrides_removed(self):
+        """模型/供应商覆盖项已彻底删除：配置里残留旧键也不再生效。"""
+        from astrbot_plugin_oil_price.config import Prefs
+
+        prefs = Prefs({"api": {"gen_model": "qwen-image-3.0", "gen_provider": "gemini"}})
+        self.assertFalse(hasattr(prefs, "gen_model"))
+        self.assertFalse(hasattr(prefs, "gen_provider"))
+        web = prefs.web_payload()
+        self.assertNotIn("gen_model", web)
+        self.assertNotIn("gen_provider", web)
+        # 旧键不参与保存，也不被清掉（保留用户数据，但不再读取）
+        self.assertEqual(prefs.apply_web_update(self._valid_push_payload()), [])
+        self.assertEqual(prefs.config["api"]["gen_model"], "qwen-image-3.0")
+        self.assertEqual(prefs.config["api"]["gen_provider"], "gemini")
+        self.assertNotIn("gen_model", prefs.config.get("basic", {}))
+        self.assertNotIn("gen_provider", prefs.config.get("basic", {}))
 
     def test_gen_timeout_out_of_range_rejected(self):
         """超时越界：给出错误提示并拒绝本次提交。"""
@@ -1805,7 +1864,7 @@ class TestGenImage(unittest.TestCase):
         errors = prefs.apply_web_update(payload)
         self.assertTrue(any("生图超时" in e for e in errors))
         # 越界值不落盘
-        self.assertEqual(prefs.config.get("api", {}).get("gen_timeout"), None)
+        self.assertEqual(prefs.config.get("basic", {}).get("gen_timeout"), None)
 
     def test_gen_timeout_reader_clamps_to_default(self):
         """读取时越界回退默认 180（脏配置不炸）。"""
@@ -1886,7 +1945,7 @@ class TestGenService(unittest.IsolatedAsyncioTestCase):
 
     async def test_submit_arguments_and_wait(self):
         svc = FakeImageService()
-        await self._gen(svc, "画一张海报", provider="gemini", model="gemini-3-pro")
+        await self._gen(svc, "画一张海报")
         self.assertEqual(len(svc.submits), 1)
         kw = svc.submits[0]
         self.assertEqual(kw["plugin_id"], "astrbot_plugin_oil_price")
@@ -1895,17 +1954,15 @@ class TestGenService(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(kw["image_count"], 1)
         self.assertEqual(kw["aspect_ratio"], "3:4")
         self.assertFalse(kw["use_rate_limit"])
-        self.assertEqual(kw["provider"], "gemini")
-        self.assertEqual(kw["model"], "gemini-3-pro")
         self.assertIsNone(kw["umo"])
 
-    async def test_submit_optional_fields_empty(self):
+    async def test_submit_has_no_provider_or_model(self):
+        """供应商与模型由生图插件自行路由：submit 入参里不含这两个键。"""
         svc = FakeImageService()
         await self._gen(svc, "p")
         kw = svc.submits[0]
-        self.assertIsNone(kw["provider"])
-        self.assertIsNone(kw["model"])
-        self.assertIsNone(kw["umo"])
+        self.assertNotIn("provider", kw)
+        self.assertNotIn("model", kw)
 
     # ---------- 成功路径 ----------
 
@@ -2302,7 +2359,7 @@ class AsyncPluginTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_oil1002_cache_off_keeps_legacy(self):
         """gen_cache 关闭：每次真实生图、保留等待语（行为同 v1.1.1）。"""
-        self.cfg["api"]["gen_cache"] = False
+        self.cfg["basic"]["gen_cache"] = False
         calls = []
         with mock.patch.object(
             plugin_main.genservice, "generate", self._counting_gen(calls)
@@ -2761,7 +2818,7 @@ class AsyncPluginTest(unittest.IsolatedAsyncioTestCase):
         self.assertGreaterEqual(len(self.ctx.sent_messages), 2)
 
     async def test_b10_image_disabled_text_only(self):
-        self.cfg["api"]["gen_enable"] = False
+        self.cfg["basic"]["gen_enable"] = False
         self.cfg["basic"]["provinces"] = ["江苏"]
         await self.plugin._daily_push()
         self.assertEqual(len(self.ctx.sent_messages), 1)

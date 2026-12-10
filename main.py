@@ -858,7 +858,8 @@ class OilPricePlugin(Star):
         各自成键，互不覆盖。
 
         生图走外部生图插件的公开 API v1（modules/genservice）：插件未安装/未启用
-        时抛 GenServiceError，由调用方回退文字版。
+        时抛 GenServiceError，由调用方回退文字版。供应商与模型由生图插件自行路由，
+        本插件不传覆盖项。
         """
         if not self.prefs.gen_enable():
             raise genimage.GenImageError("图片消息已关闭（gen_enable=false）")
@@ -881,8 +882,6 @@ class OilPricePlugin(Star):
             out_dir=TMP_DIR,
             name=f"{base_name}_{date}_{self._text_hash(text)[:8]}.png",
             timeout=self.prefs.gen_timeout(),
-            provider=self.prefs.gen_provider(),
-            model=self.prefs.gen_model(),
             umo=umo or None,
         )
         if self.prefs.gen_cache():

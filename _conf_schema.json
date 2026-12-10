@@ -168,6 +168,24 @@
         "default": {},
         "readonly": true,
         "hint": "v1.5 起限额改在通用目标行的 limit 字段配置；此键仅保留避免旧配置报错，不再读取。由「油价设置」页维护"
+      },
+      "gen_enable": {
+        "description": "🖼️ 图片消息开关",
+        "type": "bool",
+        "default": true,
+        "hint": "开启且生图插件（astrbot_plugin_gemini_image_generation）已安装启用时发送图片消息（每天随机换风格、不连续重复）；关闭或插件不可用只发文字，生图失败自动回退文字"
+      },
+      "gen_cache": {
+        "description": "♻️ 当日生图缓存",
+        "type": "bool",
+        "default": true,
+        "hint": "同一天相同内容的海报只真实生成一次，重复查询/推送直接复用已有图片（秒回、省生图费用）；关闭后每次都真实生成"
+      },
+      "gen_timeout": {
+        "description": "⏳ 生图等待超时（秒）",
+        "type": "int",
+        "default": 180,
+        "hint": "等待生图任务完成的秒数上限（30~600）；超时按生成失败处理并回退文字版"
       }
     }
   },
@@ -188,36 +206,6 @@
         "default": "",
         "readonly": true,
         "hint": "生图已改用 bot 在 AstrBot 中配置的模型提供者（密钥与 api_base 自动继承），无需单独填写"
-      },
-      "gen_model": {
-        "description": "🎨 生图模型覆盖（留空=自动）",
-        "type": "string",
-        "default": "",
-        "hint": "交给生图插件 astrbot_plugin_gemini_image_generation 的模型名；留空表示由该插件按自己的优先级自动路由"
-      },
-      "gen_provider": {
-        "description": "🧩 生图供应商覆盖（留空=自动）",
-        "type": "string",
-        "default": "",
-        "hint": "指定生图插件使用哪个供应商（如 gemini / 其他已配置供应商）；留空表示由该插件按自己的优先级自动路由"
-      },
-      "gen_timeout": {
-        "description": "⏳ 生图等待超时（秒）",
-        "type": "int",
-        "default": 180,
-        "hint": "等待生图任务完成的秒数上限（30~600）；超时按生成失败处理并回退文字版"
-      },
-      "gen_enable": {
-        "description": "🖼️ 图片消息开关",
-        "type": "bool",
-        "default": true,
-        "hint": "开启且生图插件（astrbot_plugin_gemini_image_generation）已安装启用时发送图片消息（每天随机换风格、不连续重复）；关闭或插件不可用只发文字，生图失败自动回退文字"
-      },
-      "gen_cache": {
-        "description": "♻️ 当日生图缓存",
-        "type": "bool",
-        "default": true,
-        "hint": "同一天相同内容的海报只真实生成一次，重复查询/推送直接复用已有图片（秒回、省生图费用）；关闭后每次都真实生成"
       },
       "feishu_app_id": {
         "description": "🕊️ 飞书自建应用 App ID（已废弃，自动忽略）",
