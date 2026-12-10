@@ -1715,6 +1715,16 @@ class TestGenImage(unittest.TestCase):
         self.assertIn("无倒计时区，跳过", prompt)
         self.assertNotIn("台历", prompt)
 
+    def test_oil1012_prompt_price_column_left_aligned(self):
+        """数据面板价格列必须左对齐：位数不同（7.99 / 10.56）时左边缘对齐（oil_1012）。"""
+        from astrbot_plugin_oil_price.modules import genimage
+
+        text = "⛽ 江苏油价（12-10）\n92号汽油：7.99 元/升\n98号汽油：10.56 元/升"
+        prompt = genimage.prompt_from_text(text)
+        self.assertIn("价格数字必须左对齐", prompt)
+        self.assertIn("严禁居中或右对齐", prompt)
+        self.assertIn("三列", prompt)
+
     def test_oil1012_prompt_no_change_forbids_arrows(self):
         """数据行没有涨跌标注时，提示词明确禁止模型自行添加箭头/胶囊（oil_1012）。
 
@@ -1726,6 +1736,7 @@ class TestGenImage(unittest.TestCase):
         prompt = genimage.prompt_from_text(text)
         self.assertIn("严禁自行添加", prompt)
         self.assertNotIn("圆角小胶囊", prompt)
+        self.assertNotIn("涨跌胶囊：箭头方向和颜色", prompt)  # 硬性规则条目不下发
 
     def test_oil1012_prompt_with_change_keeps_pill(self):
         """有涨跌标注时仍下发胶囊指令（回归）。"""
@@ -1735,6 +1746,7 @@ class TestGenImage(unittest.TestCase):
         prompt = genimage.prompt_from_text(text)
         self.assertIn("圆角小胶囊", prompt)
         self.assertIn("绿色", prompt)
+        self.assertIn("涨跌胶囊", prompt)
         self.assertNotIn("严禁自行添加任何箭头", prompt)
 
     def test_oil1005_daily_style_rotation(self):
@@ -1763,6 +1775,10 @@ class TestGenImage(unittest.TestCase):
         names = [s["name"] for s in genimage.STYLES]
         for s in genimage.STYLES:
             self.assertTrue(s.get("name") and s.get("text"))
+            self.assertGreaterEqual(len(s["text"]), 120)  # 内置风格描述已扩充
+            # 风格描述不提涨跌符号，避免诱导模型臆造箭头/胶囊（oil_1012）
+            self.assertNotIn("箭头", s["text"])
+            self.assertNotIn("胶囊", s["text"])
         for last in (None, *names):
             for _ in range(30):
                 picked = genimage.pick_style(genimage.STYLES, last)
