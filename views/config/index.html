@@ -151,7 +151,11 @@
     font-size: 14px; cursor: pointer; font-weight: 400;
   }
   .srow-head .s-del:hover { background: color-mix(in srgb, var(--err) 12%, transparent); }
-  .srow textarea { width: 100%; min-height: 58px; font-size: 12.5px; }
+  /* 提示词框随内容自适应高度（不出现内部滚动条） */
+  .srow textarea {
+    width: 100%; min-height: 58px; font-size: 12.5px; line-height: 1.55;
+    resize: none; overflow: hidden; box-sizing: border-box;
+  }
 
   /* 会话选择面板（oil_1010）：机器人层 + 搜索 + 会话列表 */
   .pick-panel {
@@ -586,6 +590,13 @@
   const PUSH_PRIV_PH = "QQ号 / 完整UMO";
 
   // ---------- 生图风格编辑器（oil_1012：风格可增删改并勾选启用） ----------
+  function autoGrowTextarea(el) {
+    // 隐藏页签下 scrollHeight 为 0，跳过以免把高度压成 0（切到该页签时会重算）
+    if (!el.scrollHeight) return;
+    el.style.height = "auto";
+    el.style.height = el.scrollHeight + "px";
+  }
+
   function addStyleRow(s) {
     const row = document.createElement("div");
     row.className = "srow";
@@ -597,11 +608,15 @@
       '</div>' +
       '<textarea class="s-text" maxlength="600" ' +
       'placeholder="风格提示词（追加在海报版式规则之后，如：扁平卡通插画风格，配色明快清爽）"></textarea>';
+    // 先入 DOM 再填值，才能按内容算出正确高度
+    $("styleRows").appendChild(row);
     row.querySelector(".s-enabled").checked = s.enabled !== false;
     row.querySelector(".s-name").value = s.name || "";
-    row.querySelector(".s-text").value = s.text || "";
+    const text = row.querySelector(".s-text");
+    text.value = s.text || "";
+    text.addEventListener("input", () => autoGrowTextarea(text));
+    autoGrowTextarea(text);
     row.querySelector(".s-del").addEventListener("click", () => row.remove());
-    $("styleRows").appendChild(row);
   }
 
   function collectStyles() {
@@ -614,6 +629,10 @@
 
   function initStyleEditors() {
     $("styleAdd").addEventListener("click", () => addStyleRow({}));
+    // 窗口宽度变化后按内容重算高度（换行行数会变）
+    window.addEventListener("resize", () => {
+      document.querySelectorAll("#styleRows .s-text").forEach(autoGrowTextarea);
+    });
   }
 
   function initTargetEditors() {
@@ -765,6 +784,10 @@
       document.querySelectorAll(".seg-btn").forEach((b) => b.classList.remove("active"));
       btn.classList.add("active");
       ["push", "image", "api", "memory"].forEach((k) => $("sec-" + k).classList.toggle("hidden", k !== btn.dataset.sec));
+      // 页签显示后再按内容算提示词框高度（隐藏时算不出来）
+      if (btn.dataset.sec === "image") {
+        document.querySelectorAll("#styleRows .s-text").forEach(autoGrowTextarea);
+      }
     });
   });
 
