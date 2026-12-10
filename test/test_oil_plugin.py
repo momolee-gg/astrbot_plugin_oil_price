@@ -1715,6 +1715,28 @@ class TestGenImage(unittest.TestCase):
         self.assertIn("无倒计时区，跳过", prompt)
         self.assertNotIn("台历", prompt)
 
+    def test_oil1012_prompt_no_change_forbids_arrows(self):
+        """数据行没有涨跌标注时，提示词明确禁止模型自行添加箭头/胶囊（oil_1012）。
+
+        现场：12-10 是窗口日、价格行无涨跌，模型却自行画了箭头胶囊。
+        """
+        from astrbot_plugin_oil_price.modules import genimage
+
+        text = "⛽ 江苏油价（12-10）\n92号汽油：7.99 元/升\n95号汽油：8.49 元/升"
+        prompt = genimage.prompt_from_text(text)
+        self.assertIn("严禁自行添加", prompt)
+        self.assertNotIn("圆角小胶囊", prompt)
+
+    def test_oil1012_prompt_with_change_keeps_pill(self):
+        """有涨跌标注时仍下发胶囊指令（回归）。"""
+        from astrbot_plugin_oil_price.modules import genimage
+
+        text = "⛽ 江苏油价（12-09）\n92号汽油：7.99 元/升（↓已降 0.35）"
+        prompt = genimage.prompt_from_text(text)
+        self.assertIn("圆角小胶囊", prompt)
+        self.assertIn("绿色", prompt)
+        self.assertNotIn("严禁自行添加任何箭头", prompt)
+
     def test_oil1005_daily_style_rotation(self):
         """风格按天轮换（oil_1005）：同一天内所有海报同一风格；跨天才换，
         且与前一日不同。oil_1012 起按**风格名**记录当日所用风格。"""
@@ -2514,6 +2536,48 @@ class AsyncPluginTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("江苏油价", text)
         self.assertNotIn("今日油价速览", text)
         self.assertIn("海报生成失败", text)
+
+    async def test_a06d_today_fallback_uses_window_mode(self):
+        """窗口日回退文字按 forecast 口径（价格行不带已涨/已降）。
+
+        oil_1012 修复：回退分支此前漏传 mode_info，口径漂移成 last，把上一轮
+        （十几天前）的涨跌挂到了当天价格行上。
+        """
+        data = fake_price_data(8.09, -0.35, before_days_ago=1)
+        # 生效日=明天 → 窗口日=今天（days==0），与 last 口径的 ≤2 天条件同时成立，
+        # 只有正确传了 mode_info 才不会出现「已降」
+        data["next_change_time"] = (datetime.now().date() + timedelta(days=1)).strftime(
+            "%Y%m%d"
+        )
+        with (
+            mock.patch.object(plugin_main.datasource, "fetch_province", return_value=data),
+            mock.patch.object(
+                plugin_main.forecast, "get_today_forecast", return_value=None
+            ),
+            mock.patch.object(
+                plugin_main.genservice, "generate", side_effect=RuntimeError("生图不可用")
+            ),
+        ):
+            out = await run_cmd(self.plugin.today_cmd(MockEvent(), "广东"))
+        text = out[-1]["text"]
+        self.assertIn("海报生成失败", text)
+        self.assertIn("广东油价", text)
+        self.assertNotIn("已降", text)
+        self.assertNotIn("已涨", text)
+
+    async def test_a06e_today_fallback_keeps_last_mode(self):
+        """调价 ≤2 天且非窗口日：回退文字仍按 last 口径带涨跌标注（回归）。"""
+        data = fake_price_data(8.09, -0.35, before_days_ago=1)  # 下次窗口 +5 天
+        with (
+            mock.patch.object(plugin_main.datasource, "fetch_province", return_value=data),
+            mock.patch.object(
+                plugin_main.genservice, "generate", side_effect=RuntimeError("生图不可用")
+            ),
+        ):
+            out = await run_cmd(self.plugin.today_cmd(MockEvent(), "广东"))
+        text = out[-1]["text"]
+        self.assertIn("海报生成失败", text)
+        self.assertIn("已降", text)
 
     # ---------- oil_1007：查询与推送文案分型 ----------
 

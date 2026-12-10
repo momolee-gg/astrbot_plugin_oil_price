@@ -1341,7 +1341,8 @@ class OilPricePlugin(Star):
         except Exception as e:
             logger.error(f"[油价插件] 出图失败: {e}")
             yield event.plain_result(
-                self._fallback_text(rows, alarm=False) + "\n\n⚠️ 海报生成失败，已回退文字版"
+                self._fallback_text(rows, alarm=False, mode_info=mode_info)
+                + "\n\n⚠️ 海报生成失败，已回退文字版"
             )
 
     @filter.command("我要加油")
