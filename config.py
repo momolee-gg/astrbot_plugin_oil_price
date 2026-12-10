@@ -7,7 +7,7 @@ main.py 的指令与 Web API 均经由本模块取值/写入。
 import logging
 import re
 
-from .modules import pushtarget
+from .modules import genimage, pushtarget
 from .modules.constants import (
     DATASOURCE,
     DEFAULT_FUELS,
@@ -21,8 +21,43 @@ from .modules.constants import (
 _ROW_WEEKLY_RE = re.compile(r"^weekly:([0-6])$")
 _ROW_TIME_RE = re.compile(r"^([01]?\d|2[0-3]):([0-5]\d)$")
 
+# 生图风格条数与字段长度上限（oil_1012：风格可在设置页增删改）
+_GEN_STYLE_MAX_ITEMS = 20
+_GEN_STYLE_NAME_MAX = 20
+_GEN_STYLE_TEXT_MAX = 600
+# 勾选启用的风格数下限：低于此值视为配置不完整，生图时兜底用全部风格
+_GEN_STYLE_MIN_ENABLED = 4
+
 _log = logging.getLogger(__name__)
 _on_change_warned = False
+
+
+def _default_gen_styles() -> list:
+    """内置默认风格（未配置风格时的兜底）：全部启用。"""
+    return [
+        {"name": s["name"], "text": s["text"], "enabled": True} for s in genimage.STYLES
+    ]
+
+
+def _clean_gen_styles(raw) -> list:
+    """清洗风格列表：去空白、丢弃空字段、去重名、截断超长、限制条数。"""
+    if not isinstance(raw, list):
+        return []
+    out, seen = [], set()
+    for item in raw:
+        if not isinstance(item, dict):
+            continue
+        name = str(item.get("name") or "").strip()[:_GEN_STYLE_NAME_MAX]
+        text = str(item.get("text") or "").strip()[:_GEN_STYLE_TEXT_MAX]
+        if not name or not text:
+            continue
+        if name in seen:  # 重名只保留第一条
+            continue
+        seen.add(name)
+        out.append({"name": name, "text": text, "enabled": bool(item.get("enabled", True))})
+        if len(out) >= _GEN_STYLE_MAX_ITEMS:
+            break
+    return out
 
 
 class Prefs:
@@ -76,6 +111,30 @@ class Prefs:
     def gen_cache(self) -> bool:
         """当日生图缓存（oil_1002）：同文本海报当天只生成一次，重复请求直接复用。"""
         return bool(self._gen_opt("gen_cache", True))
+
+    def gen_styles(self) -> list:
+        """生图风格列表（oil_1012，名称 + 提示词 + 是否启用），已清洗。
+
+        读取 basic.gen_styles：去空白、丢弃空字段、按名去重、截断超长、限条数；
+        列表为空或全被清洗掉时回退内置 5 种（全部启用），保证升级后行为不变。
+        """
+        cleaned = _clean_gen_styles(self._get("basic", "gen_styles", None))
+        return cleaned or _default_gen_styles()
+
+    def gen_style_pool(self) -> list:
+        """参与随机轮换的风格池：已勾选启用的那些。
+
+        勾选数不足 4 种时记一条警告并回退全部风格（兜底，不阻断生图）。
+        """
+        styles = self.gen_styles()
+        pool = [s for s in styles if s.get("enabled")]
+        if len(pool) < _GEN_STYLE_MIN_ENABLED:
+            _log.warning(
+                f"[油价插件] 生图风格勾选数不足 {_GEN_STYLE_MIN_ENABLED} 种"
+                f"（当前 {len(pool)} 种），本次生图回退使用全部 {len(styles)} 种风格"
+            )
+            return styles
+        return pool
 
     def push_frequency(self) -> str:
         """推送频率：daily=每日 / weekly=每周 / off=关闭常规推送（调价提醒独立生效）。
@@ -300,6 +359,7 @@ class Prefs:
             "gen_enable": self.gen_enable(),
             "gen_cache": self.gen_cache(),
             "gen_timeout": self.gen_timeout(),
+            "gen_styles": self.gen_styles(),
             "push_group_targets": self._stored_push_rows("push_group_targets"),
             "push_private_targets": self._stored_push_rows("push_private_targets"),
             "user_daily_limit": self.user_daily_limit(),
@@ -399,6 +459,55 @@ class Prefs:
                 if not 30 <= gen_timeout <= 600:
                     errors.append("生图超时秒数需在 30~600 之间")
                     gen_timeout = None
+
+        # 生图风格列表（oil_1012）：{name, text, enabled}，至少勾选 4 种。
+        # 页面未提交该键（旧页面缓存）时不校验也不写入，保留已存配置。
+        def _parse_gen_styles(raw):
+            """解析页面提交的风格列表 → (清洗后列表, 错误列表)。"""
+            if not isinstance(raw, list):
+                return [], ["生图风格必须是列表"]
+            if len(raw) > _GEN_STYLE_MAX_ITEMS:
+                return [], [f"生图风格最多 {_GEN_STYLE_MAX_ITEMS} 种"]
+            out, seen, errs = [], set(), []
+            for item in raw:
+                if not isinstance(item, dict):
+                    errs.append("生图风格条目格式不正确")
+                    break
+                name = str(item.get("name") or "").strip()
+                text = str(item.get("text") or "").strip()
+                if not name or not text:
+                    errs.append("生图风格的名称与提示词都不能为空")
+                    break
+                if name in seen:
+                    errs.append(f"生图风格名称重复：{name}")
+                    break
+                seen.add(name)
+                en = item.get("enabled", True)
+                enabled = (
+                    en
+                    if isinstance(en, bool)
+                    else str(en).lower() in ("1", "true", "on", "yes")
+                )
+                out.append(
+                    {
+                        "name": name[:_GEN_STYLE_NAME_MAX],
+                        "text": text[:_GEN_STYLE_TEXT_MAX],
+                        "enabled": enabled,
+                    }
+                )
+            if errs:
+                return [], errs
+            enabled_n = sum(1 for s in out if s["enabled"])
+            if enabled_n < _GEN_STYLE_MIN_ENABLED:
+                return [], [
+                    f"生图风格至少勾选 {_GEN_STYLE_MIN_ENABLED} 种（当前 {enabled_n} 种）"
+                ]
+            return out, []
+
+        styles_out = None
+        if "gen_styles" in payload:
+            styles_out, style_errors = _parse_gen_styles(payload.get("gen_styles"))
+            errors.extend(style_errors)
 
         # 通用推送目标行（oil_1010）：{id, frequency, time, limit}，
         # id 格式自动识别平台；frequency/time 留空跟随全局默认调度
@@ -501,6 +610,8 @@ class Prefs:
         basic["gen_cache"] = gen_cache
         if gen_timeout is not None:
             basic["gen_timeout"] = gen_timeout
+        if styles_out is not None:  # 生图风格（oil_1012），未提交该键时保持原样
+            basic["gen_styles"] = styles_out
         api = self._section("api")
         api["app_key"] = app_key
         return []

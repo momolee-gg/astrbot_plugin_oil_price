@@ -1640,35 +1640,317 @@ class TestGenImage(unittest.TestCase):
         self.assertIn("4. 提示区", prompt)  # 每吨摘要归提示区
         self.assertIn("若含「下调」，用绿色加粗放大突出", prompt)
 
+    def test_oil1012_pill_arrow_direction_uniform_down(self):
+        """oil_1012：四行全为下跌时，胶囊箭头方向写死为统一向下；每行都要求文字写全。"""
+        from astrbot_plugin_oil_price.modules import genimage
+
+        text = (
+            "🚨🚨 油价下跌提醒 🚨🚨\n"
+            "⛽ 江苏油价（12-10）\n"
+            "92号汽油：8.28 元/升（↓已降 0.35）\n"
+            "95号汽油：9.05 元/升（↓已降 0.33）\n"
+            "98号汽油：10.11 元/升（↓已降 0.40）\n"
+            "0号柴油：7.35 元/升（↓已降 0.21）"
+        )
+        prompt = genimage.prompt_from_text(text)
+        self.assertIn("方向统一", prompt)
+        self.assertIn("绿色", prompt)
+        # 四行胶囊描述都要写全文字、禁止只画箭头
+        pill_lines = [ln for ln in prompt.splitlines() if "圆角小胶囊" in ln]
+        self.assertEqual(len(pill_lines), 4)
+        for ln in pill_lines:
+            self.assertIn("严禁只画箭头不写文字", ln)
+            self.assertIn("向下的绿色箭头 ↓", ln)
+
+    def test_oil1012_pill_arrow_direction_mixed_rows(self):
+        """oil_1012：涨跌混合时逐行照抄原文方向，不写「统一」约束。"""
+        from astrbot_plugin_oil_price.modules import genimage
+
+        text = (
+            "🚨🚨 油价播报 🚨🚨\n"
+            "⛽ 江苏油价（12-10）\n"
+            "92号汽油：8.58 元/升（↑涨 0.32）\n"
+            "95号汽油：9.05 元/升（↓已降 0.33）\n"
+            "98号汽油：10.11 元/升（↑涨 0.20）\n"
+            "0号柴油：7.35 元/升（↓已降 0.21）"
+        )
+        prompt = genimage.prompt_from_text(text)
+        self.assertIn("每一行胶囊的箭头方向必须与该行原文一致", prompt)
+        self.assertNotIn("本图所有胶囊的箭头方向统一", prompt)
+        pill_lines = [ln for ln in prompt.splitlines() if "圆角小胶囊" in ln]
+        self.assertEqual(len(pill_lines), 4)
+        self.assertTrue(any("向上的红色箭头 ↑" in ln for ln in pill_lines))
+        self.assertTrue(any("向下的绿色箭头 ↓" in ln for ln in pill_lines))
+
+    def test_oil1012_countdown_calendar_icon(self):
+        """oil_1012：底部倒计时区的日历图标写具体（台历 + 挂环），单行/多行都覆盖。"""
+        from astrbot_plugin_oil_price.modules import genimage
+
+        one = genimage.prompt_from_text(
+            "🚨🚨 调价提醒 🚨🚨\n"
+            "⛽ 江苏：距下次调价窗口（12月12日 24时）还有 2 天\n"
+            "92号汽油：8.58 元/升（↑涨 0.32）"
+        )
+        self.assertIn("台历", one)
+        self.assertIn("挂环", one)
+        multi = genimage.prompt_from_text(
+            "🚨🚨 调价提醒 🚨🚨\n"
+            "⛽ 江苏：距下次调价窗口（12月12日 24时）还有 2 天\n"
+            "⛽ 广东：明晚 24 时调价窗口开启！要加油的今晚抓紧"
+        )
+        self.assertIn("台历", multi)
+        self.assertIn("挂环", multi)
+
+    def test_oil1012_no_countdown_skipped(self):
+        """oil_1012：无倒计时行时仍走「无倒计时区，跳过」分支，不画日历。"""
+        from astrbot_plugin_oil_price.modules import genimage
+
+        text = (
+            "🚨🚨 油价播报 🚨🚨\n"
+            "⛽ 江苏油价（12-10）\n"
+            "92号汽油：8.58 元/升（↑涨 0.32）\n"
+            "⚡ 今日油价已更新"
+        )
+        prompt = genimage.prompt_from_text(text)
+        self.assertIn("无倒计时区，跳过", prompt)
+        self.assertNotIn("台历", prompt)
+
     def test_oil1005_daily_style_rotation(self):
         """风格按天轮换（oil_1005）：同一天内所有海报同一风格；跨天才换，
-        且与前一日不同。"""
+        且与前一日不同。oil_1012 起按**风格名**记录当日所用风格。"""
         pl, _ctx, _cfg = make_plugin(name=self.id().split(".")[-1])
         s1 = pl._daily_style("2026-10-28")
         s2 = pl._daily_style("2026-10-28")  # 同日再取：不变
         self.assertEqual(s1, s2)
         st = pl._load_push_state()
         self.assertEqual(st["style_date"], "2026-10-28")
-        idx28 = st["style_idx"]
+        name28 = st["style_name"]
         s3 = pl._daily_style("2026-10-29")  # 跨天：换且必与前一日不同
         self.assertNotEqual(s3, s1)
         st = pl._load_push_state()
         self.assertEqual(st["style_date"], "2026-10-29")
-        self.assertNotEqual(st["style_idx"], idx28)
+        self.assertNotEqual(st["style_name"], name28)
         s4 = pl._daily_style("2026-10-29")  # 当日仍不变
         self.assertEqual(s4, s3)
 
     def test_styles_and_random_no_repeat(self):
+        """内置风格库仍为 5 条且字段完整；pick_style 不与上次重复。"""
         from astrbot_plugin_oil_price.modules import genimage
 
         self.assertEqual(len(genimage.STYLES), 5)
+        names = [s["name"] for s in genimage.STYLES]
         for s in genimage.STYLES:
             self.assertTrue(s.get("name") and s.get("text"))
-        for last in (None, 0, 1, 2, 3, 4):
+        for last in (None, *names):
             for _ in range(30):
-                idx = genimage.pick_style_index(last)
-                self.assertTrue(0 <= idx < len(genimage.STYLES))
-                self.assertNotEqual(idx, last)
+                picked = genimage.pick_style(genimage.STYLES, last)
+                self.assertIn(picked["name"], names)
+                if last:
+                    self.assertNotEqual(picked["name"], last)
+
+    def test_oil1012_gen_styles_default_builtin(self):
+        """未配置 gen_styles 时回退内置 5 种风格，且全部启用（升级后行为不变）。"""
+        from astrbot_plugin_oil_price.config import Prefs
+        from astrbot_plugin_oil_price.modules import genimage
+
+        prefs = Prefs(base_config())
+        styles = prefs.gen_styles()
+        self.assertEqual(len(styles), 5)
+        self.assertEqual([s["name"] for s in styles], [s["name"] for s in genimage.STYLES])
+        self.assertTrue(all(s["enabled"] for s in styles))
+        self.assertEqual(len(prefs.gen_style_pool()), 5)
+        # 显式空列表同样回退内置
+        self.assertEqual(len(Prefs({"basic": {"gen_styles": []}}).gen_styles()), 5)
+        # 非列表同样回退内置
+        self.assertEqual(len(Prefs({"basic": {"gen_styles": "x"}}).gen_styles()), 5)
+
+    def test_oil1012_gen_styles_clean(self):
+        """风格列表清洗：空字段丢弃、重名去重、超长截断、条数上限 20。"""
+        from astrbot_plugin_oil_price.config import Prefs
+
+        prefs = Prefs(
+            {
+                "basic": {
+                    "gen_styles": [
+                        {"name": "  ", "text": "x"},  # 名称为空 → 丢弃
+                        {"name": "A", "text": "  "},  # 提示词为空 → 丢弃
+                        {"name": " A ", "text": "第一条"},  # 去空白后保留
+                        {"name": "A", "text": "重复名"},  # 重名 → 只留第一条
+                        {
+                            "name": "B",
+                            "text": "很长的提示词" * 200,
+                            "enabled": False,
+                        },
+                    ]
+                }
+            }
+        )
+        styles = prefs.gen_styles()
+        self.assertEqual([s["name"] for s in styles], ["A", "B"])
+        self.assertEqual(styles[0]["text"], "第一条")
+        self.assertTrue(styles[0]["enabled"])  # enabled 缺省视为 True
+        self.assertFalse(styles[1]["enabled"])
+        self.assertEqual(len(styles[1]["text"]), 600)  # 超长截断
+
+        # 条数上限 20（超出丢弃）
+        many = [{"name": f"风格{i}", "text": f"提示{i}"} for i in range(30)]
+        capped = Prefs({"basic": {"gen_styles": many}}).gen_styles()
+        self.assertEqual(len(capped), 20)
+        self.assertEqual(capped[0]["name"], "风格0")
+        self.assertEqual(capped[-1]["name"], "风格19")
+
+    def test_oil1012_gen_style_pool_min_enabled(self):
+        """勾选数不足 4 种时兜底返回全部风格（不阻断生图）。"""
+        from astrbot_plugin_oil_price.config import Prefs
+
+        prefs = Prefs(
+            {
+                "basic": {
+                    "gen_styles": [
+                        {"name": f"S{i}", "text": f"t{i}", "enabled": i < 3}
+                        for i in range(5)
+                    ]
+                }
+            }
+        )
+        pool = prefs.gen_style_pool()
+        self.assertEqual(len(pool), 5)  # 兜底：全部风格
+        # 勾选达标时只返回勾选的那些
+        prefs2 = Prefs(
+            {
+                "basic": {
+                    "gen_styles": [
+                        {"name": f"S{i}", "text": f"t{i}", "enabled": i < 4}
+                        for i in range(6)
+                    ]
+                }
+            }
+        )
+        pool2 = prefs2.gen_style_pool()
+        self.assertEqual(len(pool2), 4)
+        self.assertTrue(all(s["enabled"] for s in pool2))
+
+    def test_oil1012_gen_styles_web_update(self):
+        """设置页提交风格：勾选不足 4 种 / 非法条目报错且不写配置；正常提交写入 basic。"""
+        from astrbot_plugin_oil_price.config import Prefs
+
+        prefs = Prefs(base_config())
+        payload = self._valid_push_payload()
+        # 勾选 3 种 → 报错、不写配置
+        payload["gen_styles"] = [
+            {"name": f"S{i}", "text": f"t{i}", "enabled": i < 3} for i in range(4)
+        ]
+        errs = prefs.apply_web_update(payload)
+        self.assertTrue(errs)
+        self.assertTrue(any("至少勾选 4 种" in e for e in errs))
+        self.assertNotIn("gen_styles", prefs.config["basic"])
+
+        # 正常提交 → 写入 basic 段
+        payload["gen_styles"] = [
+            {"name": f"S{i}", "text": f"t{i}", "enabled": True} for i in range(4)
+        ]
+        self.assertEqual(prefs.apply_web_update(payload), [])
+        saved = prefs.config["basic"]["gen_styles"]
+        self.assertEqual(len(saved), 4)
+        self.assertTrue(all(s["enabled"] for s in saved))
+        self.assertEqual(len(prefs.gen_style_pool()), 4)
+
+        # 非法条目：空名称 / 重名 / 非列表 / 超 20 条
+        bad_cases = (
+            ([{"name": "", "text": "t"}] * 4, "名称与提示词"),
+            ([{"name": "X", "text": "t"}] * 4, "重复"),
+            ("not-a-list", "列表"),
+            ([{"name": f"N{i}", "text": "t"} for i in range(21)], "最多"),
+        )
+        for bad, expect in bad_cases:
+            p2 = Prefs(base_config())
+            pay = self._valid_push_payload()
+            pay["gen_styles"] = bad
+            errs2 = p2.apply_web_update(pay)
+            self.assertTrue(any(expect in e for e in errs2), (bad, errs2))
+            self.assertNotIn("gen_styles", p2.config["basic"])
+
+        # 页面未提交该键（旧页面缓存）→ 不校验、不写入，保持原样
+        p3 = Prefs(base_config())
+        self.assertEqual(p3.apply_web_update(self._valid_push_payload()), [])
+        self.assertNotIn("gen_styles", p3.config["basic"])
+
+    def test_oil1012_daily_style_by_name(self):
+        """当日风格按名称记录：同日不变、跨天不与前一日重复；
+        当日风格被删除或取消勾选时立即重挑。"""
+        cfg = base_config()
+        cfg["basic"]["gen_styles"] = [
+            {"name": f"风格{i}", "text": f"提示词{i}", "enabled": True} for i in range(5)
+        ]
+        pl, _ctx, _cfg = make_plugin(name=self.id().split(".")[-1], config=cfg)
+
+        s1 = pl._daily_style("2026-12-01")
+        st = pl._load_push_state()
+        self.assertEqual(st["style_date"], "2026-12-01")
+        name1 = st["style_name"]
+        self.assertIn(name1, [f"风格{i}" for i in range(5)])
+        self.assertEqual(s1, f"提示词{name1[-1]}")
+        self.assertEqual(pl._daily_style("2026-12-01"), s1)  # 同日不变
+
+        # 跨天：必与前一日不同
+        prev = name1
+        for day in range(2, 9):
+            date = f"2026-12-{day:02d}"
+            pl._daily_style(date)
+            st = pl._load_push_state()
+            self.assertEqual(st["style_date"], date)
+            self.assertNotEqual(st["style_name"], prev)
+            prev = st["style_name"]
+
+        # 当日风格被取消勾选 → 同日立即重挑（不再用旧风格）
+        st = pl._load_push_state()
+        cur, cur_date = st["style_name"], st["style_date"]
+        cfg["basic"]["gen_styles"] = [
+            {
+                "name": f"风格{i}",
+                "text": f"提示词{i}",
+                "enabled": i != int(cur[-1]),
+            }
+            for i in range(5)
+        ]
+        txt = pl._daily_style(cur_date)
+        st2 = pl._load_push_state()
+        self.assertNotEqual(st2["style_name"], cur)
+        self.assertNotEqual(txt, f"提示词{cur[-1]}")
+
+        # 当日风格被整条删除 → 同日立即重挑
+        cur2, cur_date2 = st2["style_name"], st2["style_date"]
+        cfg["basic"]["gen_styles"] = [
+            {"name": f"风格{i}", "text": f"提示词{i}", "enabled": True}
+            for i in range(5)
+            if f"风格{i}" != cur2
+        ]
+        txt2 = pl._daily_style(cur_date2)
+        st3 = pl._load_push_state()
+        self.assertNotEqual(st3["style_name"], cur2)
+        self.assertNotEqual(txt2, f"提示词{cur2[-1]}")
+
+    def test_oil1012_pick_style_exclude_last_name(self):
+        """genimage.pick_style：排除上次风格名；池空返回 None；只剩一种时直接用它。"""
+        from astrbot_plugin_oil_price.modules import genimage
+
+        pool = [
+            {"name": "A", "text": "a", "enabled": True},
+            {"name": "B", "text": "b", "enabled": True},
+            {"name": "C", "text": "c", "enabled": True},
+        ]
+        for last in ("A", "B", "C", None):
+            for _ in range(30):
+                picked = genimage.pick_style(pool, last)
+                self.assertIn(picked["name"], ("A", "B", "C"))
+                if last:
+                    self.assertNotEqual(picked["name"], last)
+        # 池为空 → None（调用方兜底）
+        self.assertIsNone(genimage.pick_style([], "A"))
+        self.assertIsNone(genimage.pick_style(None, None))
+        # 只剩一种风格时无法避开重复，直接用它
+        one = [{"name": "A", "text": "a", "enabled": True}]
+        self.assertEqual(genimage.pick_style(one, "A")["name"], "A")
 
     def test_prefs_push_fields(self):
         from astrbot_plugin_oil_price.config import Prefs

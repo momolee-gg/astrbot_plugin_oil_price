@@ -295,11 +295,10 @@ async def generate(
         raise GenServiceError(f"生图任务未成功（状态 {status or '未知'}）：{err}")
 
     path = _extract_image(record, out_dir, name, timeout)
-    stats = record.get("stats") if isinstance(record.get("stats"), dict) else {}
+    # 对方任务记录顶层没有 provider/model 字段（实测确认），取不到只会打印 -
+    # 误导排查，故只记 task_id / 状态 / 耗时三项（oil_1012）
     _log.info(
         f"[油价插件] 生图完成 task_id={task_id} 状态={status} "
-        f"供应商={record.get('provider') or stats.get('provider') or '-'} "
-        f"模型={record.get('model') or stats.get('model') or '-'} "
         f"耗时={time.time() - started:.1f}s"
     )
     return path

@@ -14,12 +14,18 @@ _ROW_CHANGE_RE = re.compile(
     r"^(?P<main>.*元/升)\s*[（(](?P<chg>(?:预计\s*)?[↑↓][^（）()]*)[)）]\s*$"
 )
 
+# 底部倒计时区的日历图标描述：写具体些，避免模型把日历画成普通表格（oil_1012）
+_CALENDAR_ICON = (
+    "红色台历插画图标（红色表头、顶部两个金属挂环、下方是整齐的日期方格，一眼能认出是日历）"
+)
+
 
 class GenImageError(RuntimeError):
     """提示词构造失败（文字为空等）。"""
 
 
-# 内置风格库：随机轮换用（同一风格不连续出现）
+# 内置风格库：设置页未配置风格（或配置全被清掉）时的默认兜底，
+# 随机轮换用（同一风格不连续出现）
 STYLES = [
     {
         "name": "红色促销",
@@ -69,11 +75,21 @@ STYLES = [
 ]
 
 
-def pick_style_index(last: int = None) -> int:
-    """随机挑一个风格索引，保证与上一次不同。"""
+def pick_style(pool: list, last_name: str = None) -> dict:
+    """从风格池随机挑一条，保证与上一次用的风格（按名称）不同。
+
+    pool 为风格字典列表（{name, text, enabled}）；last_name 为上次使用的风格名，
+    命中则排除后再随机挑。池里只剩一条风格时无法避开重复，直接用它。
+    池为空返回 None（调用方需自行兜底）。
+    """
     import random
 
-    choices = [i for i in range(len(STYLES)) if i != last]
+    items = [s for s in (pool or []) if isinstance(s, dict)]
+    if not items:
+        return None
+    choices = [s for s in items if s.get("name") != last_name]
+    if not choices:  # 只剩一种风格（或与上次同名）时无法避开重复，直接用
+        choices = items
     return random.choice(choices)
 
 
@@ -135,14 +151,22 @@ def prompt_from_text(text: str, style: str = "") -> str:
             f"3. 中部白色圆角数据面板：{len(rows)} 行油价数据，每行一个条目，"
             f"多行严格左对齐——油号名称、冒号、价格、单位逐列上下对齐："
         )
+        arrow_dirs = []  # 带胶囊各行的箭头方向（up/down），用于末尾汇总约束
         for i, row in enumerate(rows, 1):
             m = _ROW_CHANGE_RE.match(row)
             if m:
                 chg = m.group("chg").strip()
-                pill = "红色" if "↑" in chg else "绿色"
+                up = "↑" in chg
+                pill = "红色" if up else "绿色"
+                arrow_dir = "向上" if up else "向下"
+                arrow_sym = "↑" if up else "↓"
+                arrow_dirs.append("up" if up else "down")
                 spec.append(
                     f"   第{i}行「{m.group('main').strip()}」，"
-                    f"行尾画一个醒目的{pill}圆角小胶囊，胶囊内白字「{chg}」"
+                    f"行尾画一个醒目的{pill}圆角小胶囊，胶囊内白字「{chg}」；"
+                    f"胶囊内必须把「{chg}」的每个字符都写全"
+                    f"（箭头符号 {arrow_sym}、汉字、数字一个都不能漏），严禁只画箭头不写文字；"
+                    f"箭头必须画成{arrow_dir}的{pill}箭头 {arrow_sym}，方向必须与原文完全一致"
                 )
             else:
                 spec.append(f"   第{i}行「{_strip_emoji(row)}」")
@@ -150,6 +174,24 @@ def prompt_from_text(text: str, style: str = "") -> str:
             "   胶囊只用一个统一的粗箭头符号（上涨用红色向上箭头、下跌用绿色向下箭头），"
             "严禁混用闪电、菱形、火苗等其他符号；胶囊之外不得再画任何涨幅符号"
         )
+        # 汇总约束：方向一致就写死统一，方向混杂则要求逐行照抄原文（oil_1012）
+        if arrow_dirs:
+            if len(set(arrow_dirs)) == 1:
+                if arrow_dirs[0] == "up":
+                    spec.append(
+                        "   本图所有胶囊的箭头方向统一为向上、颜色统一为红色，"
+                        "严禁出现相反方向或相反颜色的箭头"
+                    )
+                else:
+                    spec.append(
+                        "   本图所有胶囊的箭头方向统一为向下、颜色统一为绿色，"
+                        "严禁出现相反方向或相反颜色的箭头"
+                    )
+            else:
+                spec.append(
+                    "   每一行胶囊的箭头方向必须与该行原文一致"
+                    "（↑ 红色向上、↓ 绿色向下），严禁跨行混用"
+                )
     else:
         spec.append("3. （无油价数据区，跳过，不要画空面板）")
 
@@ -166,13 +208,13 @@ def prompt_from_text(text: str, style: str = "") -> str:
     if countdown:
         if len(countdown) == 1:
             spec.append(
-                f"5. 底部倒计时区：红色日历插画图标 + 「{_strip_emoji(countdown[0])}」，"
+                f"5. 底部倒计时区：{_CALENDAR_ICON} + 「{_strip_emoji(countdown[0])}」，"
                 f"剩余天数数字用特大号红色突出"
             )
         else:
             # 多省调价提醒：每省一行倒计时，逐行画全、严禁丢行改数（oil_1001 F6）
             spec.append(
-                f"5. 底部倒计时区：红色日历插画图标，共 {len(countdown)} 行省份数据，"
+                f"5. 底部倒计时区：{_CALENDAR_ICON}，共 {len(countdown)} 行省份数据，"
                 f"每行一条、上下整齐排列："
             )
             for i, cd in enumerate(countdown, 1):
@@ -191,7 +233,10 @@ def prompt_from_text(text: str, style: str = "") -> str:
         "- 播报文字里的emoji不要画成字符，改画成对应插画图标"
         "（🚨=警灯、⛽=加油机、⚡=闪电、📅=日历、🎉=彩带庆祝、💡=灯泡），"
         "其余emoji同理画成贴合含义的插画图标；\n"
-        "- 数据行只有引号里的内容，不要自行补画箭头、火苗、钻石等装饰符号。"
+        "- 数据行只有引号里的内容，不要自行补画箭头、火苗、钻石等装饰符号；\n"
+        "- 涨跌胶囊：箭头方向和颜色必须与该行原文一致（↑ 红色向上、↓ 绿色向下）；"
+        "胶囊内文字必须逐字照抄引号内容，严禁只画箭头不写文字，"
+        "严禁把 ↓ 画成 ↑ 或反之"
     )
 
     return "\n".join(spec) + "\n【播报原文（核对用）】\n" + body

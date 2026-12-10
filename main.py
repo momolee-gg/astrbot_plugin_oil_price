@@ -108,7 +108,7 @@ class PosterPlan:
     PLUGIN_NAME,
     "momolee-gg",
     "全国油价查询与出图播报（ShowAPI 数据源）：多省推送、"
-    "AI 生图每日海报（5 风格按日轮换，同日同风格）、推送频率（每日/每周/关闭）、"
+    "AI 生图每日海报（风格可在设置页增删改并勾选，按日轮换，同日同风格）、推送频率（每日/每周/关闭）、"
     "调价提醒（剩余≤N天预告 + 落地确认，AI 图片）、通用推送目标（QQ/飞书/任意 "
     "UMO 平台混配，全局默认调度+目标行覆盖）、推送省份自适应查询偏好、"
     "油价走势折线图、月度走势推送、加油结算单、"
@@ -296,23 +296,27 @@ class OilPricePlugin(Star):
         os.replace(tmp, self._state_file)
 
     def _daily_style(self, date: str) -> str:
-        """当日统一风格（oil_1005）：风格按「天」轮换，与消息类型/渠道无关——
+        """当日统一风格（oil_1005 / oil_1012）：风格按「天」轮换，与消息类型/渠道无关——
         同一天内查询、推送、调价提醒的所有海报共用同一风格；每天随机换一个
-        与前一日不同的风格。"""
+        与前一日不同的风格。
+
+        风格池来自设置页（basic.gen_styles，已勾选启用的那些），按**风格名**记录
+        当日所用风格：当日风格被删除或取消勾选时立即重挑。
+        """
         st = self._load_push_state()
-        idx = st.get("style_idx")
-        if (
-            st.get("style_date") == date
-            and isinstance(idx, int)
-            and 0 <= idx < len(genimage.STYLES)
-        ):
-            return genimage.STYLES[idx]["text"]
-        idx = genimage.pick_style_index(idx if isinstance(idx, int) else None)
-        st["style_idx"] = idx
+        pool = self.prefs.gen_style_pool()
+        cur_name = st.get("style_name")
+        if st.get("style_date") == date:
+            for s in pool:
+                if s.get("name") == cur_name:
+                    return s.get("text") or ""
+        # 跨天 / 当日风格已被删除或取消勾选 → 重挑（排除上一次用的风格名）
+        picked = genimage.pick_style(pool, cur_name) or genimage.STYLES[0]
+        st["style_name"] = picked.get("name")
         st["style_date"] = date
         self._save_push_state(st)
-        logger.info(f"[油价插件] 今日生图风格：{genimage.STYLES[idx]['name']}")
-        return genimage.STYLES[idx]["text"]
+        logger.info(f"[油价插件] 今日生图风格：{picked.get('name')}")
+        return picked.get("text") or ""
 
     def _image_ready(self) -> bool:
         """图片消息开关：gen_enable 开且生图插件已装且已启用。

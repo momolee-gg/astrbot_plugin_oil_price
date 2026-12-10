@@ -137,6 +137,22 @@
   .trow .t-del:hover { background: color-mix(in srgb, var(--err) 12%, transparent); }
   .tadd { background: transparent; color: var(--chip-text); border: 1px dashed var(--line-strong); }
 
+  /* 生图风格编辑器（oil_1012） */
+  .srow { border: 1px solid var(--line); border-radius: 10px; padding: 9px 11px; margin-bottom: 9px; }
+  .srow-head { display: flex; gap: 8px; align-items: center; margin-bottom: 7px; }
+  .srow-head .s-on {
+    flex: 0 0 auto; display: flex; align-items: center; gap: 5px;
+    font-size: 13px; cursor: pointer; white-space: nowrap;
+  }
+  .srow-head .s-name { flex: 1; min-width: 0; }
+  .srow-head .s-del {
+    flex: 0 0 30px; background: transparent; color: var(--err);
+    border: 1px solid var(--line); border-radius: 7px; padding: 6px 0;
+    font-size: 14px; cursor: pointer; font-weight: 400;
+  }
+  .srow-head .s-del:hover { background: color-mix(in srgb, var(--err) 12%, transparent); }
+  .srow textarea { width: 100%; min-height: 58px; font-size: 12.5px; }
+
   /* 会话选择面板（oil_1010）：机器人层 + 搜索 + 会话列表 */
   .pick-panel {
     margin-top: 10px; border: 1px solid var(--line); border-radius: 10px;
@@ -230,6 +246,7 @@
   <div class="subbar">
     <div class="seg">
       <button class="seg-btn active" data-sec="push">推送设置</button>
+      <button class="seg-btn" data-sec="image">图片消息</button>
       <button class="seg-btn" data-sec="api">接口配置</button>
       <button class="seg-btn" data-sec="memory">记忆管理</button>
     </div>
@@ -305,37 +322,6 @@
     </div>
 
     <div class="field">
-      <div class="label">🖼️ 图片消息开关</div>
-      <div class="hint">开启后推送与 /今日油价 发送 AI 生成的图片（每天随机换一种风格，不连续重复）；关闭后只发文字。生图失败自动回退文字（需已安装并启用生图插件 astrbot_plugin_gemini_image_generation）</div>
-      <label class="switch">
-        <input type="checkbox" id="gen_enable">
-        <span class="track"></span>
-        <span>发送图片消息</span>
-      </label>
-    </div>
-
-    <div class="field">
-      <div class="label">♻️ 当日生图缓存</div>
-      <div class="hint">同一天相同内容的海报只真实生成一次，重复查询/推送直接复用已有图片（秒回、省生图费用）；关闭后每次都真实生成</div>
-      <label class="switch">
-        <input type="checkbox" id="gen_cache">
-        <span class="track"></span>
-        <span>开启当日生图缓存</span>
-      </label>
-    </div>
-
-    <div class="field">
-      <div class="label">⏳ 生图等待超时（秒）</div>
-      <div class="hint">等待生图任务完成的秒数上限（30~600）；超时按生成失败处理并回退文字版</div>
-      <input type="number" id="gen_timeout" min="30" max="600" step="10" placeholder="180">
-    </div>
-
-    <div class="field">
-      <div class="label">🧩 生图插件依赖</div>
-      <div class="hint">图片消息依赖生图插件 astrbot_plugin_gemini_image_generation（需在 AstrBot 插件页安装并启用）；未安装或未启用时自动回退纯文字。供应商与模型由该插件自行路由，本插件不再提供覆盖项</div>
-    </div>
-
-    <div class="field">
       <div class="label">📅 每月推送油价走势图</div>
       <div class="hint">每月 1 日按推送时间向推送目标发送上一月的每日油价折线图</div>
       <label class="switch">
@@ -385,6 +371,49 @@
           <div class="ms-list" id="cfgFuelList"></div>
         </div>
       </div>
+    </div>
+  </div>
+
+  <div class="card hidden" id="sec-image">
+    <div class="section-title">🖼️ 图片消息</div>
+    <div class="section-desc">图片消息开关、生图缓存与生图风格（海报风格可随时增删改并勾选启用）</div>
+
+    <div class="field">
+      <div class="label">🖼️ 图片消息开关</div>
+      <div class="hint">开启后推送与 /今日油价 发送 AI 生成的图片（每天随机换一种风格，不连续重复；风格见下方「🎨 生图风格」）；关闭后只发文字。生图失败自动回退文字（需已安装并启用生图插件 astrbot_plugin_gemini_image_generation）</div>
+      <label class="switch">
+        <input type="checkbox" id="gen_enable">
+        <span class="track"></span>
+        <span>发送图片消息</span>
+      </label>
+    </div>
+
+    <div class="field">
+      <div class="label">♻️ 当日生图缓存</div>
+      <div class="hint">同一天相同内容的海报只真实生成一次，重复查询/推送直接复用已有图片（秒回、省生图费用）；关闭后每次都真实生成</div>
+      <label class="switch">
+        <input type="checkbox" id="gen_cache">
+        <span class="track"></span>
+        <span>开启当日生图缓存</span>
+      </label>
+    </div>
+
+    <div class="field">
+      <div class="label">⏳ 生图等待超时（秒）</div>
+      <div class="hint">等待生图任务完成的秒数上限（30~600）；超时按生成失败处理并回退文字版</div>
+      <input type="number" id="gen_timeout" min="30" max="600" step="10" placeholder="180">
+    </div>
+
+    <div class="field">
+      <div class="label">🎨 生图风格</div>
+      <div class="hint">生图风格可在下方随时增删改，并勾选启用哪些（至少勾选 4 种）。同一天内所有海报使用同一风格，跨天随机换一种且不与前一日重复；提示词会追加在海报版式规则之后。未配置（留空）时使用内置 5 种</div>
+      <div id="styleRows"></div>
+      <button type="button" class="ghost tadd" id="styleAdd">＋ 新增风格</button>
+    </div>
+
+    <div class="field">
+      <div class="label">🧩 生图插件依赖</div>
+      <div class="hint">图片消息依赖生图插件 astrbot_plugin_gemini_image_generation（需在 AstrBot 插件页安装并启用）；未安装或未启用时自动回退纯文字。供应商与模型由该插件自行路由，本插件不再提供覆盖项</div>
     </div>
   </div>
 
@@ -556,6 +585,37 @@
   const PUSH_GROUP_PH = "QQ群号 / 完整UMO / 飞书webhook";
   const PUSH_PRIV_PH = "QQ号 / 完整UMO";
 
+  // ---------- 生图风格编辑器（oil_1012：风格可增删改并勾选启用） ----------
+  function addStyleRow(s) {
+    const row = document.createElement("div");
+    row.className = "srow";
+    row.innerHTML =
+      '<div class="srow-head">' +
+        '<label class="s-on"><input type="checkbox" class="s-enabled"><span>启用</span></label>' +
+        '<input class="s-name" type="text" maxlength="20" placeholder="风格名称">' +
+        '<button type="button" class="s-del" title="删除">×</button>' +
+      '</div>' +
+      '<textarea class="s-text" maxlength="600" ' +
+      'placeholder="风格提示词（追加在海报版式规则之后，如：扁平卡通插画风格，配色明快清爽）"></textarea>';
+    row.querySelector(".s-enabled").checked = s.enabled !== false;
+    row.querySelector(".s-name").value = s.name || "";
+    row.querySelector(".s-text").value = s.text || "";
+    row.querySelector(".s-del").addEventListener("click", () => row.remove());
+    $("styleRows").appendChild(row);
+  }
+
+  function collectStyles() {
+    return Array.from($("styleRows").querySelectorAll(".srow")).map((r) => ({
+      name: r.querySelector(".s-name").value.trim(),
+      text: r.querySelector(".s-text").value.trim(),
+      enabled: r.querySelector(".s-enabled").checked
+    }));
+  }
+
+  function initStyleEditors() {
+    $("styleAdd").addEventListener("click", () => addStyleRow({}));
+  }
+
   function initTargetEditors() {
     $("privAdd").addEventListener("click", () => addPushRow("privRows", {}, PUSH_PRIV_PH));
     $("groupAdd").addEventListener("click", () => addPushRow("groupRows", {}, PUSH_GROUP_PH));
@@ -704,7 +764,7 @@
     btn.addEventListener("click", () => {
       document.querySelectorAll(".seg-btn").forEach((b) => b.classList.remove("active"));
       btn.classList.add("active");
-      ["push", "api", "memory"].forEach((k) => $("sec-" + k).classList.toggle("hidden", k !== btn.dataset.sec));
+      ["push", "image", "api", "memory"].forEach((k) => $("sec-" + k).classList.toggle("hidden", k !== btn.dataset.sec));
     });
   });
 
@@ -830,6 +890,8 @@
     $("gen_enable").checked = cfg.gen_enable !== false;
     $("gen_cache").checked = cfg.gen_cache !== false;
     $("gen_timeout").value = String(cfg.gen_timeout == null ? 180 : cfg.gen_timeout);
+    $("styleRows").innerHTML = "";
+    (cfg.gen_styles || []).forEach((s) => addStyleRow(s));
     syncFrequencyUI();
     $("monthly_push").checked = cfg.monthly_push !== false;
     $("privRows").innerHTML = "";
@@ -863,6 +925,7 @@
       gen_enable: $("gen_enable").checked,
       gen_cache: $("gen_cache").checked,
       gen_timeout: parseInt($("gen_timeout").value || "180", 10),
+      gen_styles: collectStyles(),
       push_group_targets: collectPushRows("groupRows"),
       push_private_targets: collectPushRows("privRows"),
       user_daily_limit: parseInt($("user_daily_limit").value || "0", 10),
@@ -1059,6 +1122,7 @@
            cfgFuel.options, cfgFuel, false, null, null);
     $("push_frequency").addEventListener("change", syncFrequencyUI);
     initTargetEditors();
+    initStyleEditors();
     initSessionPicker();
     initRegisterLink();
 
@@ -1081,6 +1145,10 @@
       }
       if (!cfgFuel.selected.length) {
         setStatus("请至少选择一个默认油号", "err");
+        return;
+      }
+      if (collectStyles().filter((s) => s.enabled).length < 4) {
+        setStatus("生图风格至少勾选 4 种", "err");
         return;
       }
       const btn = $("save");
