@@ -1676,7 +1676,7 @@ class TestGenImage(unittest.TestCase):
         prompt = genimage.prompt_from_text(text)
         self.assertIn("92号汽油：现价 8.85 元/升", prompt)
         self.assertIn("「预计 ↓降约 0.30」", prompt)  # 预测胶囊原文进提示词
-        self.assertIn("绿色圆角小胶囊", prompt)
+        self.assertIn("绿色实色大号圆角胶囊", prompt)
         self.assertIn("第1行", prompt)
         self.assertIn("第2行", prompt)
         self.assertIn("2 行油价数据", prompt)  # 预测行归数据面板
@@ -1700,7 +1700,7 @@ class TestGenImage(unittest.TestCase):
         self.assertIn("方向统一", prompt)
         self.assertIn("绿色", prompt)
         # 四行胶囊描述都要写全文字、禁止只画箭头
-        pill_lines = [ln for ln in prompt.splitlines() if "圆角小胶囊" in ln]
+        pill_lines = [ln for ln in prompt.splitlines() if "实色大号圆角胶囊" in ln]
         self.assertEqual(len(pill_lines), 4)
         for ln in pill_lines:
             self.assertIn("严禁只画箭头不写文字", ln)
@@ -1721,7 +1721,7 @@ class TestGenImage(unittest.TestCase):
         prompt = genimage.prompt_from_text(text)
         self.assertIn("每一行胶囊的箭头方向必须与该行原文一致", prompt)
         self.assertNotIn("本图所有胶囊的箭头方向统一", prompt)
-        pill_lines = [ln for ln in prompt.splitlines() if "圆角小胶囊" in ln]
+        pill_lines = [ln for ln in prompt.splitlines() if "实色大号圆角胶囊" in ln]
         self.assertEqual(len(pill_lines), 4)
         self.assertTrue(any("向上的红色箭头 ↑" in ln for ln in pill_lines))
         self.assertTrue(any("向下的绿色箭头 ↓" in ln for ln in pill_lines))
@@ -1779,7 +1779,7 @@ class TestGenImage(unittest.TestCase):
         text = "⛽ 江苏油价（12-10）\n92号汽油：7.99 元/升\n95号汽油：8.49 元/升"
         prompt = genimage.prompt_from_text(text)
         self.assertIn("严禁自行添加", prompt)
-        self.assertNotIn("圆角小胶囊", prompt)
+        self.assertNotIn("实色大号圆角胶囊", prompt)
         self.assertNotIn("涨跌胶囊：箭头方向和颜色", prompt)  # 硬性规则条目不下发
 
     def test_oil1012_prompt_with_change_keeps_pill(self):
@@ -1788,10 +1788,22 @@ class TestGenImage(unittest.TestCase):
 
         text = "⛽ 江苏油价（12-09）\n92号汽油：7.99 元/升（↓已降 0.35）"
         prompt = genimage.prompt_from_text(text)
-        self.assertIn("圆角小胶囊", prompt)
+        self.assertIn("实色大号圆角胶囊", prompt)
         self.assertIn("绿色", prompt)
         self.assertIn("涨跌胶囊", prompt)
         self.assertNotIn("严禁自行添加任何箭头", prompt)
+
+    def test_oil1012_forecast_and_official_rows_become_pills(self):
+        """预测/公告口径的标注同样识别为涨跌胶囊（此前正则只认「预计」→ 画成灰色小字）。"""
+        from astrbot_plugin_oil_price.modules import genimage
+
+        for tag in ("预测", "公告"):
+            text = f"⛽ 江苏油价（12-15）\n92号汽油：7.99 元/升（{tag} ↓降约 0.09）"
+            prompt = genimage.prompt_from_text(text)
+            self.assertIn("实色大号圆角胶囊", prompt)
+            self.assertIn(f"「{tag} ↓降约 0.09」", prompt)
+            self.assertIn("绿色", prompt)
+            self.assertIn("严禁写成灰色或浅色小字", prompt)
 
     def test_oil1005_daily_style_rotation(self):
         """风格按天轮换（oil_1005）：同一天内所有海报同一风格；跨天才换，
@@ -2691,7 +2703,7 @@ class AsyncPluginTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("广东油价", prompt)
         self.assertNotIn("油价上涨提醒", prompt)
         self.assertNotIn("上调！", prompt)  # 中性文案无 ⚡ 提示（模板图标说明除外）
-        self.assertIn("大字标题「今日油价」", prompt)  # 海报标题不再是警报样式
+        self.assertIn("超大号加粗标题字「今日油价」", prompt)  # 海报标题不再是警报样式
 
     async def test_oil1007_today_fallback_neutral(self):
         """查询出图失败回退文字同样中性：不带警报标题与 ⚡ 提示。"""
