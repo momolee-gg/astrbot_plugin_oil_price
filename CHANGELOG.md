@@ -2,6 +2,15 @@
 
 本文件记录油价插件的可见变更。格式参考 Keep a Changelog。
 
+## [未发布]
+
+### Fixed
+- **适配生图插件 astrbot_plugin_gemini_image_generation v4.2.0 的新服务接口**：对方把跨插件
+  接口从 `star_cls.get_service(1)` 改为 `context.service.require("piexian/astrbot_plugin_gemini_image_generation", "image-generation")`
+  且方法全部改为异步；升级后旧接口消失，导致 `/今日油价` 误报「未检测到生图插件」并回退文字版。
+  现优先走新接口，失败/未升级时回退旧接口（兼容 v4.1.x）
+- 生图服务不可用时每 10 分钟记一条 warning，便于区分"开关关闭"与"服务不可用"
+
 ## [1.6.0] - 2026-12-10（生图改接外部插件 + 风格配置化 + 会话隐藏）
 
 ### Added

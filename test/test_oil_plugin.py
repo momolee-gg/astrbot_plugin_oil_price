@@ -88,6 +88,23 @@ class FakeStarCls:
         return self.service
 
 
+class FakeServiceRegistry:
+    """模拟 AstrBot 的 context.service（v4.2.0+ 的 require / probe）。"""
+
+    def __init__(self, service=None):
+        self._service = service
+        self.required = []
+
+    def probe(self, provider, service_id):
+        return self._service is not None
+
+    async def require(self, provider, service_id, *, timeout=5):
+        if self._service is None:
+            raise RuntimeError("service unavailable")
+        self.required.append((provider, service_id))
+        return self._service
+
+
 class FakeImageService:
     """外部生图插件 API v1 的假实现。
 
@@ -2264,29 +2281,55 @@ class TestGenService(unittest.IsolatedAsyncioTestCase):
 
     # ---------- 服务解析 ----------
 
-    def test_resolve_service_installed_and_activated(self):
+    async def test_resolve_service_installed_and_activated(self):
         svc = FakeImageService()
         ctx = MockContext(gen_service=svc)
-        self.assertIs(genservice.resolve_service(ctx), svc)
+        self.assertIs(await genservice.resolve_service(ctx), svc)
         self.assertEqual(ctx.star_cls.api_versions, [1])  # 只请求协议版本 1
 
-    def test_resolve_service_not_installed(self):
+    async def test_resolve_service_not_installed(self):
         ctx = MockContext(gen_service=FakeImageService(), gen_installed=False)
-        self.assertIsNone(genservice.resolve_service(ctx))
+        self.assertIsNone(await genservice.resolve_service(ctx))
 
-    def test_resolve_service_not_activated(self):
+    async def test_resolve_service_not_activated(self):
         ctx = MockContext(gen_service=FakeImageService(), gen_activated=False)
-        self.assertIsNone(genservice.resolve_service(ctx))
+        self.assertIsNone(await genservice.resolve_service(ctx))
 
-    def test_resolve_service_fallback_via_get_all_stars(self):
+    async def test_resolve_service_fallback_via_get_all_stars(self):
         """没有 get_registered_star 时按 name 遍历已加载插件兜底。"""
         svc = FakeImageService()
         ctx = MockContext(gen_service=svc)
         ctx.get_registered_star = None  # 触发兜底分支
-        self.assertIs(genservice.resolve_service(ctx), svc)
+        self.assertIs(await genservice.resolve_service(ctx), svc)
 
-    def test_resolve_service_without_context(self):
-        self.assertIsNone(genservice.resolve_service(None))
+    async def test_resolve_service_without_context(self):
+        self.assertIsNone(await genservice.resolve_service(None))
+
+    async def test_resolve_service_new_api_require(self):
+        """对方 v4.2.0+：优先走 context.service.require(provider, service_id)。"""
+        svc = FakeImageService()
+        ctx = MockContext(gen_service=FakeImageService())
+        ctx.service = FakeServiceRegistry(svc)
+        self.assertIs(await genservice.resolve_service(ctx), svc)
+        self.assertEqual(
+            ctx.service.required,
+            [(genservice.SERVICE_PROVIDER, genservice.SERVICE_ID)],
+        )
+        self.assertTrue(genservice.service_available(ctx))
+
+    async def test_resolve_service_new_api_unavailable_falls_back(self):
+        """新 API require 失败（服务未发布）→ 回退旧 API 注册表。"""
+        legacy = FakeImageService()
+        ctx = MockContext(gen_service=legacy)
+        ctx.service = FakeServiceRegistry(None)
+        self.assertIs(await genservice.resolve_service(ctx), legacy)
+        self.assertTrue(genservice.service_available(ctx))
+
+    def test_service_available_false_when_nothing(self):
+        ctx = MockContext(gen_service=FakeImageService(), gen_installed=False)
+        ctx.service = FakeServiceRegistry(None)
+        self.assertFalse(genservice.service_available(ctx))
+        self.assertFalse(genservice.service_available(None))
 
     # ---------- 提交与参数 ----------
 
@@ -3916,7 +3959,7 @@ class AsyncPluginTest(unittest.IsolatedAsyncioTestCase):
             mock.patch.object(
                 plugin_main.OilPricePlugin,
                 "_gen_service",
-                return_value=FakeImageService(),
+                new=mock.AsyncMock(return_value=FakeImageService()),
             ),
             mock.patch.object(
                 feishu,

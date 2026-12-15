@@ -325,14 +325,25 @@ class OilPricePlugin(Star):
         return picked.get("text") or ""
 
     def _image_ready(self) -> bool:
-        """图片消息开关：gen_enable 开且生图插件已装且已启用。
+        """图片消息开关：gen_enable 开且生图服务当前可用。
 
-        同步廉价判定；服务未就绪/队列满等运行期问题在真正提交任务时暴露，
-        由出图失败分支回退文字版。
+        同步廉价判定（只探测服务是否已注册，不等待、不触网）；服务未就绪 /
+        队列满等运行期问题在真正提交任务时暴露，由出图失败分支回退文字版。
+        不可用时每 10 分钟记一条 warning，便于排查（如对方插件升级导致服务不可用）。
         """
         if not self.prefs.gen_enable():
             return False
-        return self._gen_service() is not None
+        if genservice.service_available(self.context):
+            return True
+        now = time.time()
+        if now - getattr(self, "_image_unready_logged", 0.0) > 600:
+            self._image_unready_logged = now
+            logger.warning(
+                "[油价插件] 生图服务当前不可用"
+                f"（未检测到 {genservice.SERVICE_PROVIDER} 的 {genservice.SERVICE_ID} 服务），"
+                "本次回退文字版；请确认生图插件已安装启用且版本兼容"
+            )
+        return False
 
     # ================= 推送轮（oil_1001：常规推送 + 调价提醒，按省份集分组） =================
 
@@ -788,16 +799,17 @@ class OilPricePlugin(Star):
             rows, self.prefs.default_fuels(), mode=mode, forecast=fc
         )
 
-    def _gen_service(self):
-        """取生图插件的服务实例（每次现取，不缓存）。
+    async def _gen_service(self):
+        """取生图服务的句柄（每次现取，不缓存）。
 
-        对方服务被重载/卸载后旧实例永久关闭，缓存会拿到死实例；
-        取不到（未安装/未启用/协议不符）返回 None，调用方回退文字版。
+        对方服务被重载/卸载后旧句柄失效（新 API 由宿主管辖），缓存会拿到死句柄；
+        取不到（未安装/未启用/服务不可用）返回 None，调用方回退文字版。
+        新 API（v4.2.0+）与旧 API（v4.1.x）由 genservice.resolve_service 兼容。
         """
         try:
-            return genservice.resolve_service(self.context)
+            return await genservice.resolve_service(self.context)
         except Exception as e:
-            logger.error(f"[油价插件] 获取生图插件服务失败: {e}")
+            logger.error(f"[油价插件] 获取生图服务失败: {e}")
             return None
 
     def _parse_province_args(self, event: AstrMessageEvent, province: str) -> list:
@@ -880,7 +892,7 @@ class OilPricePlugin(Star):
                 return cached
         style = self._daily_style(date)
         prompt = genimage.prompt_from_text(text, style=style)
-        service = self._gen_service()
+        service = await self._gen_service()
         if service is None:
             raise genservice.GenServiceError(
                 "未检测到生图插件"

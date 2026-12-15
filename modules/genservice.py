@@ -21,7 +21,10 @@ from .netguard import NetGuardError, guarded_request
 
 # 目标插件（AstrBot 插件名，即其 StarMetadata.name）
 TARGET_PLUGIN = "astrbot_plugin_gemini_image_generation"
-# 对方公开的服务协议版本（只接受整数 1）
+# 对方 v4.2.0+ 的跨插件服务标识：宿主按 author/plugin + service_id 注册/获取
+SERVICE_PROVIDER = "piexian/astrbot_plugin_gemini_image_generation"
+SERVICE_ID = "image-generation"
+# 旧版（v4.1.x）公开的服务协议版本（只接受整数 1）
 API_VERSION = 1
 # 本插件在对方服务里的调用方标识（对方按 plugin_id 做任务隔离与权限校验）
 PLUGIN_ID = "astrbot_plugin_oil_price"
@@ -43,14 +46,50 @@ class GenServiceError(RuntimeError):
 # ---------- 服务解析 ----------
 
 
-def resolve_service(context):
-    """从插件注册表取生图插件的 API v1 服务实例；取不到返回 None。
+def service_available(context) -> bool:
+    """同步、廉价：当前是否存在可用的生图服务（不等待、不调用提供方）。
 
-    同步、廉价：只做注册表查询 + 一次 get_service 调用，不触网。
-    未安装 / 未激活 / 协议版本不符 / 取服务失败，均返回 None（调用方回退文字版）。
+    新 API（对方 v4.2.0+）：context.service.probe(provider, service_id)
+    旧 API（v4.1.x）：插件注册表里已启用且 star_cls 有 get_service
+    取不到时返回 False（调用方回退文字版）。
+    """
+    if context is None:
+        return False
+    registry = getattr(context, "service", None)
+    probe = getattr(registry, "probe", None)
+    if callable(probe):
+        try:
+            if probe(SERVICE_PROVIDER, SERVICE_ID):
+                return True
+        except Exception as e:
+            _log.debug(f"[油价插件] 探测生图服务失败: {e}")
+    return _resolve_legacy(context) is not None
+
+
+async def resolve_service(context):
+    """取生图服务句柄；取不到返回 None。
+
+    优先走新 API（对方 v4.2.0+ 的 context.service.require），失败或宿主不支持时
+    回退旧 API（v4.1.x 的 star_cls.get_service(api_version=1)）。
+    返回的句柄其 submit/wait_task/cancel_task/wait_ready 都可用 await 调用。
     """
     if context is None:
         return None
+    registry = getattr(context, "service", None)
+    require = getattr(registry, "require", None)
+    if callable(require):
+        try:
+            return await require(SERVICE_PROVIDER, SERVICE_ID, timeout=READY_TIMEOUT)
+        except Exception as e:
+            _log.info(f"[油价插件] 生图服务（新 API）暂不可用: {e}")
+    return _resolve_legacy(context)
+
+
+def _resolve_legacy(context):
+    """旧 API（对方 v4.1.x）：从插件注册表取 API v1 服务实例；取不到返回 None。
+
+    未安装 / 未激活 / 协议版本不符 / 取服务失败，均返回 None。
+    """
     meta = _find_star_meta(context)
     if meta is None:
         return None
