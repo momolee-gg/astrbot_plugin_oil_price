@@ -312,7 +312,16 @@
           </select>
         </div>
         <div id="push_weekday_wrap">
-          <select id="push_weekday"></select>
+          <div class="ms" id="weekdayMs">
+            <div class="ms-box" id="weekdayBox"></div>
+            <div class="ms-panel hidden" id="weekdayPanel">
+              <div class="ms-actions">
+                <button type="button" class="ghost" id="weekdayAll">全选</button>
+                <button type="button" class="ghost" id="weekdayNone">清空</button>
+              </div>
+              <div class="ms-list" id="weekdayList"></div>
+            </div>
+          </div>
         </div>
       </div>
     </div>
@@ -542,6 +551,10 @@
   const $ = (id) => document.getElementById(id);
   const state = { options: [] };
   const provSel = { selected: [] };
+  // 默认每周推送日（多选，oil_1014）：值用中文星期名，提交时映射回 0~6
+  const WEEKDAY_NAMES = ["周一", "周二", "周三", "周四", "周五", "周六", "周日"];
+  const weekdaySel = { selected: [] };
+  let weekdayInited = false;
   const cfgFuel = { selected: [], options: [] };
   const statProv = { selected: [], options: [] };
   const statFuel = { selected: [], options: [] };
@@ -958,18 +971,6 @@
     }
   }
 
-  function fillWeekdaySelect(selected, wId = "push_weekday") {
-    const w = $(wId);
-    w.innerHTML = "";
-    const names = ["周一", "周二", "周三", "周四", "周五", "周六", "周日"];
-    names.forEach((n, i) => {
-      const o = document.createElement("option");
-      o.value = i; o.textContent = "每" + n;
-      if (i === selected) o.selected = true;
-      w.appendChild(o);
-    });
-  }
-
   function syncFrequencyUI() {
     const freq = $("push_frequency").value;
     $("push_weekday_wrap").style.visibility = freq === "weekly" ? "visible" : "hidden";
@@ -982,7 +983,15 @@
     else buildMs("provList", state.options, provSel, "provBox");
     fillTimeSelects(cfg.push_hour, cfg.push_minute);
     $("push_frequency").value = cfg.push_frequency || "daily";
-    fillWeekdaySelect(cfg.push_weekday || 0);
+    if (!weekdayInited) {
+      initMs("weekdayMs", "weekdayBox", "weekdayPanel", "weekdayList",
+             WEEKDAY_NAMES, weekdaySel, true, "weekdayAll", "weekdayNone");
+      weekdayInited = true;
+    }
+    const wdList = (cfg.push_weekdays && cfg.push_weekdays.length)
+      ? cfg.push_weekdays : [cfg.push_weekday || 0];
+    weekdaySel.selected = wdList.map((i) => WEEKDAY_NAMES[i]).filter(Boolean);
+    buildMs("weekdayList", WEEKDAY_NAMES, weekdaySel, "weekdayBox");
     $("change_remind_days").value = String(cfg.change_remind_days == null
       ? 1 : cfg.change_remind_days);
     $("auto_provinces").checked = cfg.auto_provinces === true;
@@ -1017,7 +1026,10 @@
       push_hour: parseInt($("push_hour").value, 10),
       push_minute: parseInt($("push_minute").value, 10),
       push_frequency: $("push_frequency").value,
-      push_weekday: parseInt($("push_weekday").value, 10),
+      push_weekdays: weekdaySel.selected
+        .map((n) => WEEKDAY_NAMES.indexOf(n))
+        .filter((i) => i >= 0)
+        .sort((a, b) => a - b),
       change_remind_days: parseInt($("change_remind_days").value, 10),
       auto_provinces: $("auto_provinces").checked,
       monthly_push: $("monthly_push").checked,
@@ -1260,6 +1272,10 @@
       }
       if (collectStyles().filter((s) => s.enabled).length < 4) {
         setStatus("生图风格至少勾选 4 种", "err");
+        return;
+      }
+      if ($("push_frequency").value === "weekly" && !weekdaySel.selected.length) {
+        setStatus("每周推送至少选择一天", "err");
         return;
       }
       const btn = $("save");

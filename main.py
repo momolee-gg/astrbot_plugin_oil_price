@@ -472,7 +472,8 @@ class OilPricePlugin(Star):
         for row in rows:
             regular_sent = False
             if row["frequency"] == "daily" or (
-                row["frequency"] == "weekly" and now.weekday() == row["weekday"]
+                row["frequency"] == "weekly"
+                and now.weekday() in (row.get("weekdays") or [row.get("weekday")])
             ):
                 await self._push_report(data, [row], mode_info=mode_info)
                 regular_sent = True

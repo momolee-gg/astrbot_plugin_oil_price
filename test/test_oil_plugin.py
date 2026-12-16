@@ -2046,6 +2046,69 @@ class TestGenImage(unittest.TestCase):
         one = [{"name": "A", "text": "a", "enabled": True}]
         self.assertEqual(genimage.pick_style(one, "A")["name"], "A")
 
+    def test_prefs_push_weekdays_multi(self):
+        """每周推送日多选（oil_1014）：列表升序去重；旧单值兼容；空/非法回退默认。"""
+        from astrbot_plugin_oil_price.config import Prefs
+
+        p = Prefs(
+            {
+                "basic": {
+                    "push_frequency": "weekly",
+                    "push_weekdays": [4, 0, 2, 0, 9, "x"],
+                }
+            }
+        )
+        self.assertEqual(p.push_weekdays(), [0, 2, 4])
+        self.assertEqual(p.push_weekday(), 0)  # 旧接口返回首个
+        self.assertEqual(Prefs({"basic": {"push_weekday": 3}}).push_weekdays(), [3])
+        self.assertEqual(Prefs({"basic": {"push_weekdays": []}}).push_weekdays(), [0])
+        self.assertEqual(Prefs({"basic": {"push_weekdays": "bad"}}).push_weekdays(), [0])
+
+    def test_prefs_push_weekdays_web_update(self):
+        """Web 保存：push_weekdays 落盘并同步旧键；weekly 空选/非法值报错。"""
+        from astrbot_plugin_oil_price.config import Prefs
+
+        payload = {
+            "provinces": ["江苏"],
+            "default_fuels": ["92"],
+            "push_hour": 9,
+            "push_minute": 0,
+            "push_frequency": "weekly",
+            "push_weekdays": [0, 2, 4],
+        }
+        cfg = {"basic": {}, "api": {}}
+        self.assertEqual(Prefs(cfg).apply_web_update(payload), [])
+        self.assertEqual(cfg["basic"]["push_weekdays"], [0, 2, 4])
+        self.assertEqual(cfg["basic"]["push_weekday"], 0)
+
+        errs = Prefs({"basic": {}, "api": {}}).apply_web_update(
+            dict(payload, push_weekdays=[])
+        )
+        self.assertTrue(any("至少选择一天" in e for e in errs))
+
+        errs3 = Prefs({"basic": {}, "api": {}}).apply_web_update(
+            dict(payload, push_weekdays=[0, 9])
+        )
+        self.assertTrue(any("0~6" in e for e in errs3))
+
+    def test_prefs_push_rows_inherit_weekdays_multi(self):
+        """目标行未单独设置频率时继承全局多选周几。"""
+        from astrbot_plugin_oil_price.config import Prefs
+
+        cfg = {
+            "basic": {
+                "push_frequency": "weekly",
+                "push_weekdays": [1, 3],
+                "push_group_targets": [
+                    {"id": "10001", "frequency": "", "time": "", "limit": None}
+                ],
+            }
+        }
+        rows = Prefs(cfg).push_rows()
+        self.assertEqual(rows[0]["frequency"], "weekly")
+        self.assertEqual(rows[0]["weekdays"], [1, 3])
+        self.assertEqual(rows[0]["weekday"], 1)
+
     def test_prefs_push_fields(self):
         from astrbot_plugin_oil_price.config import Prefs
 

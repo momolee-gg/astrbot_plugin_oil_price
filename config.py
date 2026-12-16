@@ -21,6 +21,24 @@ from .modules.constants import (
 _ROW_WEEKLY_RE = re.compile(r"^weekly:([0-6])$")
 _ROW_TIME_RE = re.compile(r"^([01]?\d|2[0-3]):([0-5]\d)$")
 
+
+def _clean_weekdays(raw) -> list:
+    """清洗每周推送日列表：只接受 0~6 的整数，去重升序；非法项忽略。"""
+    if not isinstance(raw, list):
+        return []
+    out = set()
+    for v in raw:
+        if isinstance(v, bool):
+            continue
+        try:
+            i = int(v)
+        except (TypeError, ValueError):
+            continue
+        if 0 <= i <= 6:
+            out.add(i)
+    return sorted(out)
+
+
 # 生图风格条数与字段长度上限（oil_1012：风格可在设置页增删改）
 _GEN_STYLE_MAX_ITEMS = 20
 _GEN_STYLE_NAME_MAX = 20
@@ -185,13 +203,24 @@ class Prefs:
             return "off"
         return v if v in ("daily", "weekly", "off") else "daily"
 
-    def push_weekday(self) -> int:
-        """每周推送日（0=周一 … 6=周日），weekly 频率时使用。"""
+    def push_weekdays(self) -> list:
+        """每周推送日列表（0=周一 … 6=周日，升序去重），weekly 频率时使用。
+
+        优先读新键 basic.push_weekdays（多选列表）；缺失/非法时回退旧键
+        basic.push_weekday（单值，兼容旧配置与旧页面缓存）；都没有则 [0]。
+        """
+        days = _clean_weekdays(self._get("basic", "push_weekdays", None))
+        if days:
+            return days
         try:
             v = int(self._get("basic", "push_weekday", 0))
         except (TypeError, ValueError):
-            return 0
-        return v if 0 <= v <= 6 else 0
+            v = 0
+        return [v] if 0 <= v <= 6 else [0]
+
+    def push_weekday(self) -> int:
+        """旧接口兼容：返回首个每周推送日（行内 weekly:N 与旧调用方使用）。"""
+        return self.push_weekdays()[0]
 
     def change_remind_days(self) -> int:
         """调价提醒天数（0=关闭整个调价提醒），任意推送频率下生效。
@@ -289,7 +318,7 @@ class Prefs:
             )
             return None
         freq_raw = str(item.get("frequency") or "").strip()
-        freq, weekday = self._resolve_row_freq(freq_raw)
+        freq, weekdays = self._resolve_row_freq(freq_raw)
         time_raw = str(item.get("time") or "").strip()
         hour, minute = self._resolve_row_time(time_raw)
         limit = None
@@ -306,7 +335,8 @@ class Prefs:
             "umo": t["umo"],
             "feishu": t["feishu"],
             "frequency": freq,
-            "weekday": weekday,
+            "weekday": weekdays[0] if weekdays else 0,
+            "weekdays": weekdays,
             "hour": hour,
             "minute": minute,
             "limit": limit,
@@ -314,16 +344,22 @@ class Prefs:
         }
 
     def _resolve_row_freq(self, freq_raw: str):
-        """行内频率：''=跟随全局默认；daily/off；weekly:N（N=0~6）；非法回退默认。"""
+        """行内频率：''=跟随全局默认；daily/off；weekly:N（N=0~6）；非法回退默认。
+
+        返回 (frequency, weekdays 列表)：weekly 时 weekdays 非空（行内覆盖为单日，
+        跟随全局则为全局的 push_weekdays 多选列表），其余为空列表。
+        """
         if not freq_raw:
-            return self.push_frequency(), self.push_weekday()
+            freq = self.push_frequency()
+            return freq, (self.push_weekdays() if freq == "weekly" else [])
         if freq_raw in ("daily", "off"):
-            return freq_raw, 0
+            return freq_raw, []
         m = _ROW_WEEKLY_RE.fullmatch(freq_raw)
         if m:
-            return "weekly", int(m.group(1))
+            return "weekly", [int(m.group(1))]
         _log.warning(f"[油价插件] 推送目标行频率非法（{freq_raw}），回退全局默认")
-        return self.push_frequency(), self.push_weekday()
+        freq = self.push_frequency()
+        return freq, (self.push_weekdays() if freq == "weekly" else [])
 
     def _resolve_row_time(self, time_raw: str):
         """行内时刻：''=跟随全局默认；HH:MM；非法回退默认。"""
@@ -384,6 +420,7 @@ class Prefs:
             "push_minute": minute,
             "push_frequency": self.push_frequency(),
             "push_weekday": self.push_weekday(),
+            "push_weekdays": self.push_weekdays(),
             "change_remind_days": self.change_remind_days(),
             "auto_provinces": self.auto_provinces(),
             "monthly_push": self.monthly_push_enabled(),
@@ -456,7 +493,39 @@ class Prefs:
         if freq not in ("daily", "weekly", "off"):
             errors.append("推送频率必须是 daily / weekly / off")
             freq = None
-        weekday = _int_in("push_weekday", 0, 6, "每周推送日", required=False)
+        # 每周推送日（多选，0=周一 … 6=周日）：新页面提交 push_weekdays 列表；
+        # 旧页面缓存只提交 push_weekday 单值 → 兼容为单元素列表
+        weekdays = None
+        if "push_weekdays" in payload:
+            raw_wd = payload.get("push_weekdays")
+            if not isinstance(raw_wd, list):
+                errors.append("每周推送日必须是列表")
+            else:
+                cleaned_wd, bad_wd = [], False
+                for item in raw_wd:
+                    if isinstance(item, bool):
+                        bad_wd = True
+                        break
+                    try:
+                        i = int(item)
+                    except (TypeError, ValueError):
+                        bad_wd = True
+                        break
+                    if not 0 <= i <= 6:
+                        bad_wd = True
+                        break
+                    if i not in cleaned_wd:
+                        cleaned_wd.append(i)
+                if bad_wd:
+                    errors.append("每周推送日只能是 0~6 的整数")
+                else:
+                    weekdays = sorted(cleaned_wd)
+        if weekdays is None and "push_weekday" in payload:
+            one = _int_in("push_weekday", 0, 6, "每周推送日", required=False)
+            if one is not None:
+                weekdays = [one]
+        if freq == "weekly" and weekdays is not None and not weekdays:
+            errors.append("每周推送至少选择一天")
         remind = _int_in("change_remind_days", 0, 3, "调价提醒天数", required=False)
         auto_prov = payload.get("auto_provinces", False)
         auto_prov = (
@@ -625,8 +694,10 @@ class Prefs:
         basic["provinces"] = cleaned_prov
         basic["push_hour"], basic["push_minute"] = hour, minute
         basic["push_frequency"] = freq or "daily"
-        if weekday is not None:
-            basic["push_weekday"] = weekday
+        if weekdays is not None:
+            basic["push_weekdays"] = weekdays
+            # 旧键同步为首个选中日，兼容仍读单值的旧逻辑
+            basic["push_weekday"] = weekdays[0] if weekdays else 0
         if remind is not None:
             basic["change_remind_days"] = remind
         basic["auto_provinces"] = auto_prov

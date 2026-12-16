@@ -64,11 +64,18 @@
         "default": "daily",
         "hint": "全局默认调度，目标行未单独设置时使用；每日=每天到点推送；每周=仅每周推送日推送；关闭=不发常规推送，调价提醒与月度图照常"
       },
+      "push_weekdays": {
+        "description": "📅 默认每周推送日（多选，0=周一 … 6=周日）",
+        "type": "list",
+        "default": [0],
+        "hint": "push_frequency=weekly 且目标行未单独设置频率时使用；可多选，至少选一天（由「油价设置」页维护）"
+      },
       "push_weekday": {
-        "description": "📅 默认每周推送日（0=周一 … 6=周日）",
+        "description": "📅 默认每周推送日（旧单值，已由多选 push_weekdays 取代）",
         "type": "int",
         "default": 0,
-        "hint": "push_frequency=weekly 且目标行未单独设置频率时使用"
+        "readonly": true,
+        "hint": "仅保留兼容旧配置；新页面使用 push_weekdays"
       },
       "change_remind_days": {
         "description": "🔔 调价提醒（0=关闭）",
