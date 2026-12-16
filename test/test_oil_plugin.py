@@ -4889,6 +4889,45 @@ class TestSeenSessionHandlers(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(saved, ["猫饼:GroupMessage:oc1"])
 
+    async def test_s13_cache_clear_today_and_all(self):
+        """生图缓存清理（oil_1013）：today 只清当天 ai_*，all 清全部，monthly_ 不动。"""
+        pl, _ctx, _cfg = make_plugin(name="s13")
+        cache_dir = Path(plugin_main.TMP_DIR)
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        today = pl.store.today()
+
+        def _touch(name: str) -> None:
+            target = cache_dir / name
+            # 测试自检：文件名不得含路径分隔符或上级目录，限定在缓存目录内
+            assert target.parent == cache_dir and ".." not in name
+            target.write_text("x", encoding="utf-8")
+
+        for name in (
+            f"ai_江苏_{today}_abcd1234.png",
+            f"ai_江苏_{today}_abcd1234.png.meta.json",
+            "ai_江苏_2020-01-01_old.png",
+            "monthly_2026-11.png",
+        ):
+            _touch(name)
+
+        with mock.patch.object(plugin_main, "request", FakeRequest({"scope": "today"})):
+            data = json.loads((await pl._web_cache_clear()).body)
+        self.assertTrue(data["ok"])
+        self.assertEqual(data["removed"], 2)
+        left = {p.name for p in cache_dir.iterdir()}
+        self.assertIn("ai_江苏_2020-01-01_old.png", left)
+        self.assertIn("monthly_2026-11.png", left)
+
+        with mock.patch.object(plugin_main, "request", FakeRequest({"scope": "all"})):
+            data = json.loads((await pl._web_cache_clear()).body)
+        self.assertEqual(data["removed"], 1)
+        left = {p.name for p in cache_dir.iterdir()}
+        self.assertNotIn("ai_江苏_2020-01-01_old.png", left)
+        self.assertIn("monthly_2026-11.png", left)
+
+        with mock.patch.object(plugin_main, "request", FakeRequest({"scope": "x"})):
+            self.assertEqual((await pl._web_cache_clear()).status_code, 400)
+
 
 # ======================= 真实 API 冒烟（可选） =======================
 

@@ -175,6 +175,12 @@ class OilPricePlugin(Star):
             "sessions_hide",
         )
         context.register_web_api(
+            f"/{PLUGIN_NAME}/cache/clear",
+            self._web_cache_clear,
+            ["POST"],
+            "cache_clear",
+        )
+        context.register_web_api(
             f"/{PLUGIN_NAME}/targets/test",
             self._web_target_test,
             ["POST"],
@@ -1158,6 +1164,50 @@ class OilPricePlugin(Star):
             return error_response("配置写入失败，详见日志", status_code=500)
         logger.info(f"[油价插件] 会话隐藏列表更新（{action}）：{len(saved)} 条")
         return json_response({"ok": True, "hidden": saved, "hidden_count": len(saved)})
+
+    def _clear_image_cache(self, scope: str) -> int:
+        """清理 AI 海报缓存（oil_1013）：scope=today 只清当天，all 清全部。
+
+        只删 `ai_*` 海报及其 `.meta.json`；`monthly_*` 走势图不动。
+        返回删除的文件数。
+        """
+        today = self.store.today()
+        removed = 0
+        try:
+            names = os.listdir(TMP_DIR)
+        except OSError:
+            return 0
+        for name in names:
+            if not name.startswith("ai_"):
+                continue
+            if scope == "today" and f"_{today}_" not in name:
+                continue
+            # 防御：listdir 返回的应是不含路径分隔符的文件名，出现即跳过，绝不越出缓存目录
+            if ".." in name or "/" in name or "\\" in name:
+                logger.warning(f"[油价插件] 跳过异常缓存文件名: {name}")
+                continue
+            try:
+                os.remove(os.path.join(TMP_DIR, name))
+                removed += 1
+            except OSError as e:
+                logger.warning(f"[油价插件] 删除缓存文件失败（{name}）: {e}")
+        return removed
+
+    async def _web_cache_clear(self):
+        """设置页手动清理生图缓存：body {scope: "today"|"all"}。
+
+        清理后下一次查询/推送会重新真实生图（会重新计费）。
+        """
+        payload = await request.json(default={})
+        payload = payload if isinstance(payload, dict) else {}
+        scope = str(payload.get("scope") or "").strip()
+        if scope not in ("today", "all"):
+            return error_response("scope 必须是 today / all", status_code=400)
+        removed = self._clear_image_cache(scope)
+        logger.info(
+            f"[油价插件] 已清理生图缓存（{'当天' if scope == 'today' else '全部'}）：{removed} 个文件"
+        )
+        return json_response({"ok": True, "scope": scope, "removed": removed})
 
     async def _web_target_test(self):
         """向单个目标行立即发送一条测试消息（行内当前 id，无需先保存）。

@@ -416,6 +416,15 @@
     </div>
 
     <div class="field">
+      <div class="label">🧹 清理生图缓存</div>
+      <div class="hint">清理后下一次查询/推送会重新真实生图（会重新计费）。「当天」只清今天的 AI 海报，「全部」清所有 AI 海报缓存；月度走势图不受影响</div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap">
+        <button type="button" class="ghost" id="cacheClearToday">清空当天缓存</button>
+        <button type="button" class="ghost" id="cacheClearAll">清除全部缓存</button>
+      </div>
+    </div>
+
+    <div class="field">
       <div class="label">⏳ 生图等待超时（秒）</div>
       <div class="hint">等待生图任务完成的秒数上限（30~600）；超时按生成失败处理并回退文字版</div>
       <input type="number" id="gen_timeout" min="30" max="600" step="10" placeholder="180">
@@ -1212,6 +1221,18 @@
            cfgFuel.options, cfgFuel, false, null, null);
     $("push_frequency").addEventListener("change", syncFrequencyUI);
     initTargetEditors();
+    // 生图缓存清理（oil_1013）：只删 ai_* 海报缓存，不动月度走势图
+    async function clearImageCache(scope) {
+      try {
+        const res = await bridge.apiPost("cache/clear", { scope });
+        const label = scope === "today" ? "当天" : "全部";
+        setStatus("已清理" + label + "生图缓存（" + (res.removed || 0) + " 个文件）", "ok");
+      } catch (e) {
+        setStatus("清理失败：" + e.message, "err");
+      }
+    }
+    $("cacheClearToday").addEventListener("click", () => clearImageCache("today"));
+    $("cacheClearAll").addEventListener("click", () => clearImageCache("all"));
     initStyleEditors();
     initSessionPicker();
     initRegisterLink();
